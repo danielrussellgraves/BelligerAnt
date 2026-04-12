@@ -31,18 +31,19 @@ Open Terminal (search "Terminal" in Spotlight) and run:
 STEP 3 -- Make play.command double-clickable (one time only)
 ------------------------------------------------------------
   1. Open Terminal
-  2. Run this command (drag play.command into Terminal for path):
+  2. Run this command (type the command below with a space after, then drag play.command into Terminal for path, and press enter):
        chmod +x
-  3. Then run:
+  3. Then run this command (type the command below with a space after, then drag play.command into Terminal for path, and press enter):
        xattr -d com.apple.quarantine
   4. If macOS shows a security warning, right-click play.command
      -> Open -> Open to dismiss it permanently.
+  5. You should now be able to launch the game by double clicking on play.command
 
 STEP 4 -- Launch the game
 -------------------------
 Double-click play.command to start the game.
 
-FALLBACK METHOD (always works):
+FALLBACK METHOD (always works, as long as you have Python3 and pygame already installed):
   1. Open Terminal
   2. Type:  bash  (with a space after "bash")
   3. Drag play.command into the Terminal window
