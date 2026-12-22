@@ -1,22 +1,31 @@
-import pygame
-import random
-import math
 import array
+import heapq
+import json
+import math
+import os
+import random
+import sys
+
+import pygame
 
 # ===========================================================================
 # BelligerAnt -- main.py
 # A real-time strategy game. Build an ant colony, gather food, fight enemies.
 # Recruit foragers to collect food and guards to fight. Ants advance into
 # specialised roles via two advancement trees (forager line / guard line).
-# Forager line: Forager->Scout->Carrier/Porter/Hauler/Scavenger/Harvester/Leaf-Cutter/Aphid Farmer
-# Guard line:   Guard->Fire Ant/Poison Ant/Undertaker->Soldier->Major Soldier->Super Major
-#               Undertaker->Gravekeeper->Necrophorist
-# The game ends when all ants are dead or the last anthill is destroyed.
+# (see ADVANCEMENT TREE below for the full tree).
+# You win by holding TERRITORY_WIN_FRAC of the map for TERRITORY_HOLD_FRAMES.
+# You lose when your last anthill is destroyed or all of your ants are dead.
+#
+# File layout: configuration -> sound and music -> terrain and highways ->
+# food, leaves and aphid farms -> creatures -> rallies, records and events ->
+# ants -> anthills, queens and enemy ants -> pheromone and toolbar drawing ->
+# game state and reset_game() -> settings -> beginner tips -> main loop.
+# Units: distances are pixels, times are frames (60 per second) unless noted.
 # ===========================================================================
 # ===========================================================================
 # CONFIGURATION
 # ===========================================================================
-# ---------------------------------------------------------------------------
 SCREEN_WIDTH, SCREEN_HEIGHT = 1420, 890
 PLAY_H = SCREEN_HEIGHT - 150
 
@@ -30,29 +39,70 @@ MAP_H     = PLAY_H       * MAP_SCALE   # 1480 px
 # Updated each frame by edge scrolling and clamped to map bounds.
 cam_x = 0.0
 cam_y = 0.0
-CAM_SPEED    = 5    # pixels per frame when scrolling
+CAM_SPEED    = 5    # pixels per frame when scrolling at the screen edge
+CAM_KEY_SPEED = CAM_SPEED * 2.4 * 1.10   # pixels per frame with the arrow keys (13.2; 12 +10%)
 CAM_MARGIN   = 40   # pixels from screen edge that triggers scroll
 _mm_dragging = False  # True while the player is dragging the minimap viewport
 edge_scroll_enabled    = False  # toggle for mouse-edge-of-screen camera scrolling (off by default)
 enemy_anthill_enabled  = True   # on by default
-_enemy_anthill_timer_started = False  # True once timer resets at mult 3.0
+SHOW_HOME_ENEMY_ANTHILL_TOGGLE = False   # True brings back the Enemy Anthill On/Off button on the home screen
 _enemy_anthill_next_threshold = 4.0  # next difficulty_mult to spawn an anthill at
-rally_point            = None   # (world_x, world_y) or None; guards move here when wandering
-rally_target_enemy     = None   # enemy entity to track; guards follow it until it dies or rally expires
+ENEMY_ANTHILL_STEP_LOW  = round(1.15 / 1.05 / 1.10 / 1.07 / 1.05 / 1.05, 4)    # threat levels between enemy anthills below threat 10 (~0.844)
+ENEMY_ANTHILL_STEP_HIGH = round(0.575 / 1.05 / 1.10 / 1.07 / 1.05 / 1.05, 4)   # ... and at/above threat 10 (~0.422)
+FIRST_ENEMY_ANTHILL_DELAY = int(50 * 60 * 1.15)   # extra frames (57.5 s) the FIRST enemy anthill waits after its threshold
+THREAT_WARN_FRAMES = 10 * 60   # warn this long before a new enemy anthill or lizard arrives
+LATER_ENEMY_ANTHILL_DELAY = int(50 * 60 * 1.15 / 1.05 / 1.10 / 1.07 / 1.05 / 1.05)   # extra frames (~42.2 s) each LATER enemy anthill waits after its threshold
+_first_eh_delay = FIRST_ENEMY_ANTHILL_DELAY   # countdown for the next enemy anthill (name kept for history)
+# --- Rallies: up to MAX_RALLIES at once. Each is a Rally (see below); guard-type
+# ants that follow one hold a reference to it in ant._rally.
+MAX_RALLIES            = 3
+rallies                = []     # active Rally objects, oldest first
+DEFEND_SAFE_FRAMES     = 10 * 60  # a defence ends once its anthill has been safe this long
+DEFEND_DANGER_RADIUS   = 250    # enemies this close to a defended anthill count as danger
+DEFEND_RECRUIT_RADIUS  = 700    # guard-type ants this close to a defended home anthill join its defence
+DEFEND_RING_RADIUS     = 60     # defenders patrol a ring this far from the anthill
+HUNT_CLICK_RADIUS      = 30 * 1.35   # click this close to a creature to hunt it (40.5 px; 30 +35%)
+SIEGE_CLICK_RADIUS     = 70     # click this close to an enemy anthill to siege it
+ANTHILL_MIN_SPACING    = 170    # no two anthills (yours, enemy or defeated) closer than this, centre to centre
+SIEGE_REACH_BONUS      = 35     # extra reach sieging ants get against the anthill
+SIEGE_SELF_DEFENSE_R   = 45     # sieging ants only break off for enemies this close
+DEFEND_RADIUS          = 450    # combat ants this close to a home anthill under attack go defend it
+SWARM_RADIUS           = 400    # a guard fighting an enemy ant calls free guards this close to join in
+SWARM_FOLLOW_MAX       = 600    # called guards give up if the enemy gets this far away
+SWARM_CALL_INTERVAL    = 30     # frames between calls for the same enemy ant
+SWARM_CALL_FRAMES      = 300    # how long a called guard stays committed (refreshed by new calls)
+RETURN_NO_FLEE_DIST    = 150    # ants carrying food home stop fleeing enemies within this distance of an anthill
+SIEGE_RECRUIT_RADIUS   = 1000   # during a siege, guard-type ants this close to the sieged anthill join it
+SIEGE_RECRUIT_INTERVAL = 120    # frames between siege recruitment sweeps (2s)
+RALLY_RECRUIT_RADIUS   = 400   # plain rallies and hunts keep recruiting free guards within this range
+RALLY_RECRUIT_INTERVAL = 180   # ...every 3 s (sieges use a wider radius)
+FORAGE_RECRUIT_INTERVAL = 270   # forage markers recruit every 4.5 s
+DEFEND_ALERT_FRAMES    = 240    # how long (frames) an anthill stays 'under attack' after a hit
 build_mode_rally       = False  # True while waiting for player to click a rally location
-rally_timer            = 0      # frames remaining on current rally point (0 = none)
-rally_cooldown         = 0      # frames until player can set a new rally point
-RALLY_DURATION         = 30 * 60  # frames the rally point stays active (30s)
-RALLY_COOLDOWN         = 15 * 60  # 15-second cooldown between rally uses
+build_mode_queen       = False  # True while waiting for player to click a defeated anthill for a queen
+QUEEN_TARGET_CLICK_R   = 70     # click this close to a defeated anthill to send the queen there
+_food_hotspot          = None   # (col,row) of the richest 1/16th of the map; shown on minimap until first anthill
+auto_buy_forager       = False  # shift+click Forager: keep buying foragers as food allows
+auto_buy_guard         = False  # shift+click Guard: keep buying guards as food allows
+AUTO_BUY_INTERVAL      = 180    # frames between auto-buy batches (3s; same batch size as a click)
+_auto_buy_timer        = 0
+_auto_buy_sound_timer  = 0
+rally_cooldown         = 0      # frames until the next rally charge comes back
+RALLY_MAX_CHARGES      = 3      # rally charges stack up to this many while unused
+rally_charges          = RALLY_MAX_CHARGES   # placements available right now
+RALLY_COOLDOWN         = 30 * 60   # 30 s to refill one rally charge (20 s +50%)
+RALLY_DURATION         = 30 * 60   # plain rallies last 30 s (hunts last until the target dies)
 FORAGE_COOLDOWN        = 15 * 60  # 15-second cooldown between forage uses
 forage_point           = None     # (wx, wy) — forage destination; ants travel here then forget it
 forage_used_once       = False    # True after the player has used forage at least once
 forage_cooldown        = 0        # frames remaining on forage cooldown
+FORAGE_DURATION        = RALLY_DURATION   # forage signal lasts as long as a plain rally (30 s)
+forage_timer           = 0        # frames left on the active forage signal
 build_mode_forage      = False    # True while waiting for player to click forage location
 _confirm_reset         = False    # True while the "are you sure?" modal is showing
 colony_names           = {}       # dict: id(anthill) -> name string
 colony_naming_mode     = False    # True while player is typing a colony name
-_naming_anthill        = None     # which anthill is being named (index into anthills)
+_naming_anthill        = None     # the Anthill object being named
 queen_ants             = []       # QueenAnt instances currently walking to a new anthill
 defeated_anthills_available = 0   # number of defeated enemy anthills awaiting a queen
 UNDERTAKER_DROP_RADIUS   = 150  # undertakers drop bodies this far from the anthill
@@ -60,18 +110,36 @@ UNDERTAKER_MIN_CARRY     = 120  # min pixels an undertaker must carry before dro
 
 # --- Game timer thresholds (in game_timer units at difficulty_speed=1.0) ---
 DIFF_MULT_DIVISOR        = 3783  # controls threat escalation speed (lower = faster)
-BEGINNER_GRACE_FRAMES    = 7200  # 2-minute grace period for Beginner mode
-BEGINNER_BEETLE_DELAY    = 900   # game_timer before first beetle in Beginner
+THREAT_PACE              = 1 / 1.15  # game_timer advance per frame (x difficulty); 1/1.15 = all threat 15% slower
+BEGINNER_GRACE_FRAMES    = 10800  # 3-minute grace period for Beginner mode (was 2 min)
+GRACE_FRAMES             = 2700   # 45-second grace period before threats (was 30 s; Hard/Extreme get 75%)
+BEGINNER_BEETLE_DELAY    = 900   # game_timer before the first beetle/caterpillar in Beginner
 BEGINNER_CAP_THRESHOLD   = 3960  # game_timer before enemy caps lift in Beginner
 BIRD_SPAWN_THRESHOLD     = 16000 # game_timer before birds can visit
 BIRD_HELPFUL_THRESHOLD   = 12000 # game_timer before bird_helpful tip fires
 ANTHILL_MIN_SPAWN_DIST   = 1200  # min px distance between enemy anthill and player anthill
-QUEEN_COST               = 2000  # food cost to send a queen to a captured anthill
+QUEEN_COST               = 2000  # food cost to send a queen to a defeated anthill
 QUEEN_SPEED              = 1.0   # queen walks slowly — she is precious
 QUEEN_MAX_HEALTH         = 100.0  # same as forager — queen is vulnerable while walking
-PLAYER_ANTHILL_MAX_HEALTH = 219.0  # HP of each player anthill; enemy ants deal 5 dmg/hit
+# --- Ant highways: worn paths linking the player's anthills (food carriers, rallied
+# ants, foragers answering a Forage call and queens all use them) ---
+ROADS_ENABLED     = True   # set False to turn the highway mechanic off (dev command "road" toggles it)
+ROAD_SPEED_MULT   = 2.8    # player ants move this much faster while on a highway (3.5 -20%)
+ROAD_HALF_WIDTH   = 20     # px from the centre line that counts as "on" the road (speed bonus)
+ROAD_DRAW_HALF_WIDTH = 12  # visual half-width of the painted road (narrower than the effect)
+ROAD_ATTRACT_DIST = 70     # ants heading the same way within this distance steer onto the road
+ROAD_MIN_TRIP     = 110    # only ants with a target at least this far away use roads
+TERRITORY_WIN_FRAC   = 0.35       # share of the map your territory must cover (see _update_territory) ...
+TERRITORY_HOLD_FRAMES = 60 * 60    # ... continuously for this long (60 s of game time) to win
+ROAD_ROUTE_GAIN   = 0.85   # ants detour via a road only if it's at least 15% quicker
+ROAD_REPLAN_FRAMES = 45    # frames between an ant's checks of its road route
+PLAYER_ANTHILL_MAX_HEALTH = 219.88  # HP of each player anthill (226.68 -3%); see ENEMY_ANT_HILL_DAMAGE
 MIN_ANTLION_INTERVAL     = 12000 # minimum frames between antlion spawns
 MIN_LIZARD_INTERVAL      = 16000 # minimum frames between lizard spawns
+# How quickly wandering guard-class ants swing toward a new heading each frame
+# (1.0 = instant). Lower = smoother turning; the largest ants turn the slowest.
+COMBAT_TURN_SMOOTH = {"guard": 0.45, "poison_ant": 0.45, "fire_ant": 0.4, "soldier": 0.35,
+                      "major_soldier": 0.25, "super_major": 0.18}
 ANT_SPEED = 1.5         # base movement speed for all ants (pixels/frame)
 
 # --- Health & death ---
@@ -79,10 +147,11 @@ ANT_SPEED = 1.5         # base movement speed for all ants (pixels/frame)
 # STOCHASTIC_DAMAGE: HP lost when the random roll triggers
 # TOXIC_RADIUS/TOXIC_DAMAGE: dead ant bodies emit a toxic aura after DEATH_GRACE frames
 ANT_MAX_HEALTH    = 100.0
-DEATH_CHANCE      = 0.00525  # ~0.5% per frame ≈ expected 5 HP loss/s at 60 fps
+DEATH_CHANCE      = 0.00525  # ~0.5% per frame x 2.5 HP = about 0.8 HP lost per second on average
 STOCHASTIC_DAMAGE = 2.5      # HP lost per triggered death chance roll
 TOXIC_RADIUS      = 35
 TOXIC_DAMAGE      = 0.40  # HP/frame dealt to living ants inside a corpse's aura
+TOXIC_HILL_SAFE_R = 40    # corpses this close to any anthill (player or enemy) are harmless
 _TOXIC_AVOID_RADIUS_SQ = (TOXIC_RADIUS * 2.5) ** 2  # precomputed avoidance zone
 DEATH_GRACE       = 240   # frames after death before body emits toxic aura (~4 seconds)
 
@@ -90,13 +159,24 @@ DEATH_GRACE       = 240   # frames after death before body emits toxic aura (~4 
 # Play area divided into GRID_SIZE px cells. Each stores 0-MAX_PHEROMONE.
 # Ants deposit pheromone as they move; returning ants deposit 10x stronger.
 # Grid evaporates each frame by sqrt(evap_rate).
-# Slider range: 0.970 (fast) to 0.999 (slow). Default 0.99108 sits at ~73% of range.
+# Slider range: 0.970 (fast) to ~0.9997 (slow), logarithmic in trail half-life. Default 0.997 sits near the middle.
 GRID_SIZE = 10
 COLS = MAP_W // GRID_SIZE
 ROWS = MAP_H // GRID_SIZE
 MAX_PHEROMONE = 100.0
+PHEROMONE_FOLLOW_OUTWARD = True   # searching ants only follow trail cells leading away from home
+                                  # (trails are laid by food carriers, so outward = toward food)
 
-MAX_FOOD_COUNT = 247    # max simultaneous food items on the map
+MAX_FOOD_COUNT = 296    # max simultaneous food items on the map
+FOOD_CLUSTER_SHARE = 0.7905  # share of food placed in clusters (rest is scattered):
+                             # 296 x 0.7905 = 234 clustered over 13 clusters (~18 each),
+                             # 62 scattered
+FOOD_CLUSTER_COUNT   = 13   # food source clusters per map
+# Fair starts: the map is split into 8 regions (4 columns x 2 rows). At the start of
+# each game every region must hold between these fractions of the average share of
+# food (MAX_FOOD_COUNT / 8), and every region gets at least one cluster (at most two).
+FOOD_REGION_MIN_FRAC = 0.55
+FOOD_REGION_MAX_FRAC = 1.60
 
 # --- Spawn costs (food deducted when player creates an ant) ---
 FORAGER_COST        = 4
@@ -118,76 +198,77 @@ GUARD_COST        = 6
 # --- Level 2 ---
 # GUARD_ADVANCE_KILLS: kills a Guard needs before it can advance
 GUARD_ADVANCE_KILLS   = 1
-ADVANCE_COST_GUARD = 11  # +25% advancement cost
+ADVANCE_COST_GUARD = 14  # -2% (was 15)
 FIRE_ANT_MAX_HEALTH    = 200.0
 FIRE_ANT_DAMAGE_BEETLE = 54.3375
 
-ADVANCE_COST_UNDERTAKER = 11  # +25% advancement cost
+ADVANCE_COST_UNDERTAKER = 14  # -2% (was 15)
 UNDERTAKER_MAX_HEALTH  = 180.0
 UNDERTAKER_SPEED       = 2.03
 
-FORAGER_ADVANCE_FOOD      = 3   # food deliveries before a Forager can advance to Scout
-ADVANCE_COST_SCOUT = 8  # +25% advancement cost
+FORAGER_ADVANCE_FOOD      = 2   # food deliveries before a Forager can advance to Scout
+ADVANCE_COST_SCOUT = 11  # -2% (was 12)
 SCOUT_MAX_HEALTH = 150.0
 SCOUT_SPEED      = 2.2
 SCOUT_CARRY      = 2
 
 # --- Level 3 ---
 FIRE_ANT_ADVANCE_KILLS  = 1
-ADVANCE_COST_SOLDIER = 21  # +25% advancement cost
+ADVANCE_COST_SOLDIER = 24  # -2% (was 25)
 SOLDIER_MAX_HEALTH       = 1000.0
 SOLDIER_DAMAGE           = 150.94
 
-SCOUT_ADVANCE_FOOD      = 5    # food deliveries before a Scout can advance
-ADVANCE_COST_CARRIER = 15  # +25% advancement cost
+SCOUT_ADVANCE_FOOD      = 4    # food deliveries before a Scout can advance
+ADVANCE_COST_CARRIER = 18  # -2% (was 19)
 CARRIER_MAX_HEALTH       = 250.0
 CARRIER_SPEED            = 2.4
 CARRIER_CARRY            = 5
 
-ADVANCE_COST_SCAVENGER = 15  # +25% advancement cost
+ADVANCE_COST_SCAVENGER = 18  # -2% (was 19)
 SCAVENGER_MAX_HEALTH   = 200.0
 SCAVENGER_SPEED        = 2.4
 
-ADVANCE_COST_POISON_ANT = 11  # +25% advancement cost
-POISON_ANT_MAX_HEALTH       = ANT_MAX_HEALTH   # same base stats as soldier
-POISON_ANT_DEATH_BURST      = 1050.0           # = 2 × SUPER_MAJOR_DAMAGE (525*2)
-POISON_ANT_DEATH_BURST_RANGE = 30              # pixel radius of the Poison Ant death burst
+ADVANCE_COST_POISON_ANT = 14  # -2% (was 15)
+POISON_ANT_MAX_HEALTH       = ANT_MAX_HEALTH   # same health as a Guard
+POISON_ANT_DEATH_BURST      = 1968.75          # 1575 +25%
+POISON_ANT_DEATH_BURST_RANGE = 88              # pixel radius of the Poison Ant death burst (80 +10%)
+POISON_ANT_ATTACK_COOLDOWN  = 30               # frames between Poison Ant attacks (twice as often as other fighters' 60)
 
-UNDERTAKER_ADVANCE_FOOD  = 4
-ADVANCE_COST_GRAVEKEEPER = 21  # +25% advancement cost
+UNDERTAKER_ADVANCE_FOOD  = 3
+ADVANCE_COST_GRAVEKEEPER = 24  # -2% (was 25)
 GRAVEKEEPER_MAX_HEALTH  = 300.0
 GRAVEKEEPER_SPEED       = 2.26
 
 # --- Level 4 ---
 SOLDIER_ADVANCE_KILLS      = 1
-ADVANCE_COST_MAJOR_SOLDIER = 31  # +25% advancement cost
+ADVANCE_COST_MAJOR_SOLDIER = 35  # -2% (was 36)
 MAJOR_SOLDIER_MAX_HEALTH  = 2000.0
 MAJOR_SOLDIER_DAMAGE      = 301.875
 
-CARRIER_ADVANCE_FOOD       = 7
-ADVANCE_COST_PORTER = 31  # +25% advancement cost
+CARRIER_ADVANCE_FOOD       = 6
+ADVANCE_COST_PORTER = 35  # -2% (was 36)
 PORTER_MAX_HEALTH         = 400.0
 PORTER_SPEED              = 2.8
 PORTER_CARRY              = 8   # food units carried per trip
 
-SCAVENGER_ADVANCE_FOOD   = 5   # deliveries before a Scavenger can advance to Harvester
-ADVANCE_COST_HARVESTER = 31  # +25% advancement cost
+SCAVENGER_ADVANCE_FOOD   = 4   # deliveries before a Scavenger can advance to Harvester
+ADVANCE_COST_HARVESTER = 35  # -2% (was 36)
 HARVESTER_MAX_HEALTH    = 350.0
 HARVESTER_SPEED         = 2.8
 
-GRAVEKEEPER_ADVANCE_FOOD = 6
-ADVANCE_COST_NECROPHORIST = 31  # +25% advancement cost
+GRAVEKEEPER_ADVANCE_FOOD = 5
+ADVANCE_COST_NECROPHORIST = 35  # -2% (was 36)
 NECROPHORIST_MAX_HEALTH  = 500.0
 NECROPHORIST_SPEED       = 2.49
 
 # --- Level 5 ---
 MAJOR_SOLDIER_ADVANCE_KILLS = 1
-ADVANCE_COST_SUPER_MAJOR = 65  # +25% advancement cost
+ADVANCE_COST_SUPER_MAJOR = 73  # -2% (was 74)
 SUPER_MAJOR_MAX_HEALTH    = 3000.0  # HP of Super Major
 SUPER_MAJOR_DAMAGE        = 525.0
 
-PORTER_ADVANCE_FOOD         = 12
-ADVANCE_COST_HAULER = 65  # +25% advancement cost
+PORTER_ADVANCE_FOOD         = 8
+ADVANCE_COST_HAULER = 73  # -2% (was 74)
 HAULER_MAX_HEALTH         = 600.0
 HAULER_SPEED              = 3.2
 HAULER_CARRY              = 12  # food units carried per trip
@@ -200,24 +281,30 @@ SUPER_MAJOR_REGEN_RATE  = 0.084  # HP/frame regen for Super Major (lower than ot
 
 # ===========================================================================
 # ENEMY ANT COLONY CONSTANTS
+# When and how often enemy anthills appear is set near the top of the file
+# (FIRST_/LATER_ENEMY_ANTHILL_DELAY and ENEMY_ANTHILL_STEP_LOW/HIGH).
 # ---------------------------------------------------------------------------
-# These values are stubs — tune them once the AI is fleshed out.
-# ---------------------------------------------------------------------------
-ENEMY_ANT_MAX_HEALTH       = 330.0
-ENEMY_ANT_SPEED            = 1.6     # matches second definition
-ENEMY_ANT_DAMAGE           = 69.3
-ENEMY_ANT_ATTACK_RANGE     = 12      # px — same as beetle
-ENEMY_ANT_ATTACK_COOLDOWN  = 60      # frames between attacks
-ENEMY_ANT_HUNT_RANGE       = 120     # px before it locks onto a player ant
-ENEMY_ANT_WANDER_RANGE     = 150     # px of random wander radius
-ENEMY_ANTHILL_HEALTH       = 500.0   # anthill can be destroyed by player ants
-ENEMY_ANT_SPAWN_INTERVAL   = 600     # frames between auto-spawns (~10s)
-ENEMY_ANT_MAX_POP          = 8       # max simultaneous enemy ants per colony
-ENEMY_ANTHILL_SPAWN_DELAY  = 24000   # frames before first enemy colony appears (~6.5 min at normal speed)
+ENEMY_ANT_MAX_HEALTH    = 607.8  # HP of each enemy ant (633.13 -4%)
+ENEMY_ANT_SPEED         = 1.6    # slightly faster than base player ants
+ENEMY_ANT_DAMAGE        = 87.328  # damage per hit to player ants and enemies (84.784 +3%)
+ENEMY_ANT_ATTACK_RANGE  = 14     # pixel radius for melee contact
+ENEMY_ANT_ATTACK_COOL   = 50     # frames between attacks
+ENEMY_ANT_REGEN_RATE    = 0.08   # HP regenerated per frame when not attacking
+ENEMY_ANT_HUNT_RANGE    = 350    # px radius enemy ants use to detect and hunt player entities
+ENEMY_ANT_HILL_DAMAGE   = 3.152  # damage per hit to player anthill (3.060 +3%)
+
+ENEMY_ANTHILL_MAX_HEALTH   = 87051.4  # HP of each enemy anthill (85344.5 +2%)
+ENEMY_ANTHILL_SURGE_ENABLED = False  # True = enemy anthills spawn faster while under attack
+ENEMY_ANTHILL_SURGE_MULT   = 4.8    # spawn-rate multiplier while under attack (when enabled)
+ENEMY_ANTHILL_SPAWN_INTERVAL = 258   # frames between normal enemy ant spawns (263 / 1.02: 2% more often)
+ENEMY_ANTHILL_MAX_ANTS      = 8      # max live enemy ants per colony at once (when cap enabled)
+ENEMY_ANT_CAP_DEFAULT       = False  # set True to re-enable the per-difficulty enemy ant cap
+enemy_ant_cap_enabled       = ENEMY_ANT_CAP_DEFAULT  # runtime state; dev command "horde" toggles it
+ENEMY_ANTHILL_INITIAL_ANTS  = 3      # ants spawned immediately on placement
 # ===========================================================================
 # ENEMY SETTINGS
 # ===========================================================================
-# Beetle: most common enemy. Hunts ants, eats food. Scales with difficulty.
+# Beetle: most common early enemy. Hunts ants. Scales with difficulty.
 BEETLE_MAX_HEALTH      = 70.7  # base HP of a Beetle (scales with difficulty_mult) [net +10% from original]
 BEETLE_BASE_SPEED      = 1.8
 BEETLE_MAX_SPEED       = 3.0
@@ -238,15 +325,16 @@ CATERPILLAR_SPAWN_INTERVAL = 2100  # frames between caterpillar spawns at diffic
 MAX_CATERPILLARS           = 5   # base max caterpillars; scales with difficulty up to hard cap
 MAX_CATERPILLARS_HARD_CAP  = 12  # absolute ceiling on caterpillars regardless of difficulty
 
-# NOTE: Antlion code is NOT currently active. It is preserved here so the
-# feature can be re-enabled in the future without rewriting it.
+# Antlion: very late threat. Sits still in a pit and pulls in passing ants. The
+# first one comes ANTLION_SPAWN_INTERVAL frames (~13 min) after threat 3.0.
+ANTLIONS_ENABLED       = True    # False = no antlions
 ANTLION_MAX_HEALTH     = 250.0
 ANTLION_DAMAGE         = 40.0
 ANTLION_PIT_RADIUS     = 40
-ANTLION_SPAWN_INTERVAL = 48000
+ANTLION_SPAWN_INTERVAL = 48000  # frames; shortens with threat, down to MIN_ANTLION_INTERVAL
 MAX_ANTLIONS           = 2
 
-# Lizard: late-game boss. Spawns at difficulty 4x. Scales with difficulty.
+# Lizard: late-game boss. Appears from threat 5.0. Scales with difficulty.
 LIZARD_MAX_HEALTH      = 1532.0   # base HP of a Lizard (scales with difficulty_mult)
 LIZARD_SPEED           = 1.00  # base movement speed of a Lizard
 LIZARD_DAMAGE          = 300.0
@@ -268,24 +356,24 @@ STREAMS_ENABLED = False
 # Leaves fall from above at random intervals and act as impassable obstacles.
 # ---------------------------------------------------------------------------
 LEAF_RADIUS          = 30    # collision/push radius in pixels
-ADVANCE_COST_LEAF_CUTTER = 15  # +25% advancement cost
+ADVANCE_COST_LEAF_CUTTER = 18  # -2% (was 19)
 LEAF_CUTTER_MAX_HEALTH   = 175.0 # slightly more than scout (150)
 LEAF_CUTTER_SPEED        = round(2.2 * 0.85, 4)  # 15% slower than scout (1.87)
-LEAF_CUTTER_ADVANCE_FOOD  = 3     # leaf deliveries before a Leaf-Cutter can advance
-ADVANCE_COST_APHID_FARMER = 31  # +25% advancement cost
+LEAF_CUTTER_ADVANCE_FOOD  = 2     # leaf deliveries before a Leaf-Cutter can advance
+ADVANCE_COST_APHID_FARMER = 35  # -2% (was 36)
 APHID_FARMER_MAX_HEALTH  = 250.0 # level 3 unit — similar to carrier
 APHID_FARMER_SPEED       = 2.4   # same as carrier
 APHID_FARM_FOOD_COST     = 500   # food cost to place an aphid farm
 APHID_FARM_LEAF_COST     = 4     # leaves required to place an Aphid Farm
 APHID_FARM_RADIUS        = 35    # visual/interaction radius of the aphid farm
-APHID_FARM_SPAWN_INTERVAL= 180   # frames between aphid food items spawning (~3s)
+APHID_FARM_MIN_SPACING   = 2 * APHID_FARM_RADIUS + 10   # farm centres at least this far apart (no overlap)
+APHID_FARM_SPAWN_INTERVAL= 171   # frames between aphid food items spawning (180 / 1.05: 5% more food)
 APHID_FARM_WANDER_RADIUS = 80    # aphid farmers stay within this radius of the farm
 LEAF_FALL_SPEED      = 1.2   # pixels per frame while falling
-LEAF_SPAWN_INTERVAL  = 1200  # frames between leaf spawns (~20s at 60fps)
-MAX_LEAVES           = 12    # maximum leaves on the map at once
+LEAF_SPAWN_INTERVAL  = 1200  # frames between leaf spawns (~20s at 60fps); there is no cap on leaves
 
 # ---------------------------------------------------------------------------
-# BIRD constants — a finch/junco that visits occasionally to clear corpses
+# BIRD constants — a junco that visits occasionally to clear corpses
 # ---------------------------------------------------------------------------
 BIRD_SPAWN_INTERVAL  = 4050   # frames between bird visits (±600 random jitter)
 BIRD_SPEED           = 2.8    # large bird, slightly slower
@@ -304,9 +392,44 @@ BEETLE_LEGS_COLOR  = (50,  20,   5)
 # the sounds are all in the key of D major.
 # ===========================================================================
 # ---------------------------------------------------------------------------
+# macOS: let the click that brings the window to the front also count as a
+# click (otherwise the first click after switching windows is swallowed).
+os.environ.setdefault("SDL_MOUSE_FOCUS_CLICKTHROUGH", "1")
 pygame.mixer.pre_init(44100, -16, 2, 512)
 pygame.init()
-screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT))
+# SCALED keeps the game's logical 1420x890 resolution and lets SDL scale it to the
+# window or the whole screen (letterboxed, mouse coordinates mapped automatically).
+# RESIZABLE enables the macOS green full-screen button and window resizing.
+try:
+    screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.SCALED | pygame.RESIZABLE)
+except Exception:
+    screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT))
+is_fullscreen = False
+
+def _toggle_fullscreen():
+    """Switch between a window and full screen (Cmd+Ctrl+F, F11, Option+Enter,
+    or the Full Screen button on the start screen; Esc leaves full screen)."""
+    global screen, is_fullscreen
+    try:
+        pygame.display.toggle_fullscreen()
+    except Exception:
+        try:
+            _flags = pygame.SCALED | (pygame.RESIZABLE if is_fullscreen else pygame.FULLSCREEN)
+            screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT), _flags)
+        except Exception:
+            return
+    is_fullscreen = not is_fullscreen
+
+def _sync_fullscreen_flag():
+    """Keep is_fullscreen in step when the window changes size by other means
+    (the macOS green button, window zoom or dragging the window edge)."""
+    global is_fullscreen
+    try:
+        ww, wh = pygame.display.get_window_size()
+        dw, dh = pygame.display.get_desktop_sizes()[0]
+        is_fullscreen = ww >= dw and wh >= dh
+    except Exception:
+        pass
 pygame.display.set_caption("BelligerAnt")
 # Show loading screen immediately so there is no black-screen pause
 screen.fill((58, 118, 40))
@@ -319,6 +442,8 @@ font       = pygame.font.SysFont("Arial", 14, bold=True)
 font_small = pygame.font.SysFont("Arial", 13, bold=False)
 font_medium = pygame.font.SysFont("Arial", 12, bold=True)
 font_huge  = pygame.font.SysFont("Arial", 80, bold=True)
+font_notice = pygame.font.SysFont("Arial", 17, bold=True)  # notifications & countdowns (top-left stack)
+UI_STACK_X, UI_STACK_TOP, UI_STACK_W, UI_STACK_GAP = 20, 36, 380, 6  # top-left notification column
 font_btn   = pygame.font.SysFont("Arial", 11, bold=True)   # compact button labels
 clock      = pygame.time.Clock()
 
@@ -335,7 +460,7 @@ def make_sound(notes, volume=0.055):
                 env = 1.0
                 if i < 500: env = i / 500.0
                 elif i > samples - 500: env = (samples - i) / 500.0
-                
+
                 val = int(env * volume * 32767.0 * math.sin(2.0 * math.pi * freq * t))
                 buf.append(val)
                 buf.append(val)
@@ -350,7 +475,6 @@ D4, F_sharp_4, A4, D5, F_sharp_5 = 293.66, 369.99, 440.00, 587.33, 739.99
 E4, B4, E5, B5 = 329.63, 493.88, 659.25, 987.77  # extra notes for queen sfx
 
 sfx_food       = make_sound([(D5, 100)])
-sfx_dead_ant   = make_sound([(D4, 200)])
 sfx_dead_enemy = make_sound([(A4, 100), (F_sharp_5, 150)])
 sfx_create     = make_sound([(D4, 80), (F_sharp_4, 80), (A4, 100)])
 sfx_advance     = make_sound([(D4, 80), (F_sharp_4, 80), (A4, 80), (D5, 200)])
@@ -362,11 +486,53 @@ sfx_bird         = make_sound([(523.25, 120), (659.25, 120), (783.99, 180)], vol
 sfx_triumph      = make_sound([(D4,60),(F_sharp_4,60),(A4,60),(D5,60),(F_sharp_5,200)], volume=0.09)  # triumphant fanfare
 sfx_lizard_kill  = make_sound([(D5,80),(A4,60),(F_sharp_4,60),(D4,60),(A4,80),(D5,200)], volume=0.10)  # victory over lizard
 sfx_drop_ant     = make_sound([(D4, 80), (A4, 60)], volume=0.055)   # undertaker drops body (Necrophorist line)
+sfx_alarm        = make_sound([(880.0, 90), (660.0, 90), (880.0, 90), (660.0, 160)], volume=0.09)  # anthill under attack
 sfx_queen        = make_sound([(E4,80),(A4,80),(B4,80),(E5,80),(B5,250)], volume=0.10)  # regal ascending arpeggio
 sfx_leaf_pick    = make_sound([(F_sharp_5, 60), (A4, 60)], volume=0.055)  # leaf picked up
 sfx_leaf_place   = make_sound([(A4, 60), (F_sharp_4, 80)], volume=0.055)  # leaf placed/delivered
 sfx_aphid_farm   = make_sound([(D5, 80), (F_sharp_5, 80), (A4, 120)], volume=0.07)  # aphid farm placed
 sfx_game_over    = make_sound([(D5,100),(A4,100),(F_sharp_4,100),(D4,300)], volume=0.10)  # game over
+
+def make_crash_sound(notes, volume=0.09, crash_ms=260, crash_vol=0.10, seed=1):
+    """A short crumbling 'crash' (low-passed noise that dies away, like a mound
+    collapsing) layered under a sequence of (freq_hz, duration_ms) notes."""
+    try:
+        rate = 44100
+        rng_ = random.Random(seed)
+        tone = []
+        for freq, dur in notes:
+            n = int(rate * dur / 1000.0)
+            for i in range(n):
+                env = min(1.0, i / 400.0, (n - i) / 600.0)
+                # a touch of the octave below for body
+                tone.append(env * (math.sin(2 * math.pi * freq * i / rate) * 0.8
+                                   + math.sin(math.pi * freq * i / rate) * 0.35))
+        nc = int(rate * crash_ms / 1000.0)
+        total = max(len(tone), nc)
+        buf = array.array('h')
+        lp = 0.0
+        for i in range(total):
+            v = tone[i] * volume if i < len(tone) else 0.0
+            if i < nc:
+                lp += (rng_.uniform(-1, 1) - lp) * 0.08          # low-passed noise = rumble
+                decay = (1.0 - i / nc) ** 2
+                v += lp * crash_vol * 3.0 * decay
+            val = int(max(-1.0, min(1.0, v)) * 32767.0)
+            buf.append(val); buf.append(val)
+        try:
+            return pygame.mixer.Sound(buffer=buf)
+        except TypeError:
+            return pygame.mixer.Sound(buffer=buf.tobytes())
+    except Exception:
+        return None
+
+A3, C4, F4, A5 = 220.00, 261.63, 349.23, 880.00
+# Your anthill falls to the enemy: a collapse, then a sinking minor line
+sfx_hill_lost      = make_crash_sound([(A4, 110), (F4, 110), (D4, 130), (C4, 130), (A3, 420)],
+                                      volume=0.08, crash_ms=420, crash_vol=0.05, seed=7)
+# You destroy an enemy anthill: a crunch, then a bright rising fanfare
+sfx_hill_destroyed = make_crash_sound([(D4, 70), (A4, 70), (D5, 70), (F_sharp_5, 70), (A5, 320)],
+                                      volume=0.075, crash_ms=300, crash_vol=0.045, seed=3)
 
 sound_enabled = True
 music_enabled  = True
@@ -386,18 +552,41 @@ def play_sound(sfx):
 #   TRACK_PANIC2  "Ant_Hill_Panic_2.mp3"         — enemies present, second panic track
 #   TRACK_LIZARD  "Lizard_Theme.mp3"             — plays when lizard is alive/incoming
 #   TRACK_BIRD    "Junco_theme.mp3"              — plays while bird is on the field
-import os as _os
 _font_anthill_lbl = None  # lazy-init: cached anthill label surfaces
-_DIR = _os.path.dirname(_os.path.abspath(__file__))
+_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# Crash log: if the game ever crashes, the error is written to
+# belligerant_crash.log next to the game (newest crash at the bottom)
+# so it is easy to send to the developer. The crash still shows in the terminal.
+CRASH_LOG_PATH = os.path.join(_DIR, "belligerant_crash.log")
+def _crash_hook(exc_type, exc, tb):
+    """Uncaught-exception handler: append the error to the crash log, then show
+    it in the terminal as usual. Ctrl+C is a normal way to quit, not a crash."""
+    if issubclass(exc_type, KeyboardInterrupt):
+        sys.__excepthook__(exc_type, exc, tb)
+        return
+    import traceback as _tb, datetime as _dt, platform as _pf
+    try:
+        with open(CRASH_LOG_PATH, "a") as _fh:
+            _fh.write("=" * 70 + "\n")
+            _fh.write(f"BelligerAnt crash  {_dt.datetime.now():%Y-%m-%d %H:%M:%S}\n")
+            _fh.write(f"Python {_pf.python_version()}  pygame {pygame.version.ver}  "
+                      f"SDL {'.'.join(map(str, pygame.get_sdl_version()))}  {_pf.platform()}\n")
+            _fh.write("".join(_tb.format_exception(exc_type, exc, tb)))
+        print(f"\n*** BelligerAnt crashed - details saved to {CRASH_LOG_PATH}\n")
+    except Exception:
+        pass
+    sys.__excepthook__(exc_type, exc, tb)
+sys.excepthook = _crash_hook
 
 # Base / variation tracks (rotate through all for variety)
-TRACK_BASE    = _os.path.join(_DIR, "main_ant_theme.mp3")
-TRACK_VAR1    = _os.path.join(_DIR, "variation_main_theme_1.mp3")
-TRACK_VAR2    = _os.path.join(_DIR, "variation_main_theme_2.mp3")
-TRACK_PANIC   = _os.path.join(_DIR, "Ant_Hill_Panic.mp3")
-TRACK_PANIC2  = _os.path.join(_DIR, "Ant_Hill_Panic_2.mp3")
-TRACK_LIZARD  = _os.path.join(_DIR, "Lizard_Theme.mp3")
-TRACK_BIRD    = _os.path.join(_DIR, "Junco_theme.mp3")
+TRACK_BASE    = os.path.join(_DIR, "main_ant_theme.mp3")
+TRACK_VAR1    = os.path.join(_DIR, "variation_main_theme_1.mp3")
+TRACK_VAR2    = os.path.join(_DIR, "variation_main_theme_2.mp3")
+TRACK_PANIC   = os.path.join(_DIR, "Ant_Hill_Panic.mp3")
+TRACK_PANIC2  = os.path.join(_DIR, "Ant_Hill_Panic_2.mp3")
+TRACK_LIZARD  = os.path.join(_DIR, "Lizard_Theme.mp3")
+TRACK_BIRD    = os.path.join(_DIR, "Junco_theme.mp3")
 
 # Music state
 _current_track  = None   # path of currently loaded track
@@ -415,7 +604,7 @@ def _load_track(path, start_pos=0.0):
         pygame.mixer.music.set_volume(0.342)
         pygame.mixer.music.play(0, start=start_pos)  # play once; get_busy() → False on end
         _current_track = path
-    except Exception as _e:
+    except Exception:
         # File missing — fall back to base track silently
         if path != TRACK_BASE:
             try:
@@ -455,19 +644,22 @@ def _stop_bird_music():
     except Exception:
         pass
 
-def _music_tick(difficulty_mult, alive_lizards, lizard_spawn_timer, current_lizard_interval, alive_beetles=0, alive_caterpillars=0):
+def _music_tick(difficulty_mult, alive_lizards, lizard_spawn_timer, current_lizard_interval, alive_beetles=0, alive_caterpillars=0,
+                alive_enemy_ants=0):
     """Advance the background music queue. Called once per frame.
 
     Track priority (highest wins):
       1. Bird override  — TRACK_BIRD, while a bird is on the field
       2. Lizard / imminent — TRACK_LIZARD, when lizard alive or <3s from spawn
-      3. Panic mix      — [TRACK_BASE, TRACK_PANIC] alternating, threat >= 3x
-      4. Base           — TRACK_BASE only
+      3. Panic mix      — panic tracks alternating with the calm ones, while any
+                          beetle, caterpillar or enemy ant is alive
+      4. Calm           — TRACK_BASE, TRACK_VAR1 and TRACK_VAR2 in turn
 
-    When the desired queue changes the current track is restarted immediately.
+    When the desired queue changes, a track that is also in the new queue plays
+    on to its end; otherwise the new queue starts at once.
     Within a queue, the next track starts when the current one ends.
     """
-    global _music_q_idx, _music_queue, _current_track
+    global _music_q_idx, _music_queue
     if not music_enabled:
         return
     if _bird_override:
@@ -480,7 +672,7 @@ def _music_tick(difficulty_mult, alive_lizards, lizard_spawn_timer, current_liza
 
     if alive_lizards > 0 or lizard_imminent:
         desired_queue = [TRACK_LIZARD]
-    elif (alive_beetles > 0 or alive_caterpillars > 0):
+    elif alive_beetles > 0 or alive_caterpillars > 0 or alive_enemy_ants > 0:
         desired_queue = [TRACK_BASE, TRACK_PANIC, TRACK_VAR1, TRACK_PANIC2, TRACK_VAR2, TRACK_PANIC]
     else:
         desired_queue = [TRACK_BASE, TRACK_VAR1, TRACK_VAR2]
@@ -501,18 +693,118 @@ def _music_tick(difficulty_mult, alive_lizards, lizard_spawn_timer, current_liza
         _music_q_idx = (_music_q_idx + 1) % len(_music_queue)
         _load_track(_music_queue[_music_q_idx])
 
-# Start with base track
+# Start with base track (unless the saved settings say Music: Off)
 _music_queue = [TRACK_BASE]
 _music_q_idx = 0
+def _saved_music_on():
+    """True unless the saved settings say Music: Off (read here because the
+    music starts before _load_settings runs)."""
+    try:
+        with open(os.path.join(os.path.expanduser("~"), ".belligerant_settings.json")) as fh:
+            return json.load(fh).get("music", True) is not False
+    except Exception:
+        return True
 try:
-    _load_track(TRACK_BASE)
+    if _saved_music_on():
+        _load_track(TRACK_BASE)
 except Exception:
     pass
 
 # ===========================================================================
-# TERRAIN -- pre-rendered grass surface (built once at startup)
-# Layers: tiled colour variation -> pixel grain -> grass blade tufts -> vignette
+# TERRAIN -- pre-rendered grass surface (built once per game)
+# Layers: tiled colour variation -> pixel grain -> grass blade tufts -> sandy
+# patches -> darkened bottom edge (highways are painted on by _rebuild_roads)
 # ===========================================================================
+SAND_PATCHES = (7, 12)   # how many irregular sandy patches each map gets (cosmetic only)
+
+def _add_sand_patches(surf, rng, W, H):
+    """Paint a few irregular sandy patches over the grass. Each patch is one to
+    three overlapping lobes with wobbly outlines (a radius that varies around the
+    edge), feathered into the grass through a dry, yellowed fringe, with grass
+    nibbling at the edge, sand grain, damp spots, pebbles and the odd tuft.
+    Purely cosmetic: different every game, no effect on play."""
+    for _ in range(rng.randint(*SAND_PATCHES)):
+        cx, cy = rng.uniform(140, W - 140), rng.uniform(140, H - 140)
+        size = rng.choice((0.6, 0.8, 1.0, 1.0, 1.3, 1.7))
+        lobes = []
+        for _l in range(rng.choice((1, 2, 2, 3))):
+            R = rng.uniform(38, 70) * size
+            lx = cx + rng.uniform(-1, 1) * R * 0.9; ly = cy + rng.uniform(-1, 1) * R * 0.7
+            harm = [(k, R * rng.uniform(0.04, 0.17) / (1 + 0.15 * k), rng.uniform(0, math.tau)) for k in range(2, 7)]
+            harm += [(k, R * rng.uniform(0.01, 0.035), rng.uniform(0, math.tau)) for k in range(7, 14)]
+            stretch = rng.uniform(1.0, 1.7); rot = rng.uniform(0, math.pi)
+            lobes.append((lx, ly, R, harm, stretch, rot))
+        def outline(lobe, grow):
+            """Outline points of one lobe, grown outward by grow pixels."""
+            lx, ly, R, harm, stretch, rot = lobe
+            pts = []
+            for i in range(48):
+                th = i * math.tau / 48
+                r = R + grow + sum(a * math.sin(k * th + ph) for k, a, ph in harm)
+                ex, ey = math.cos(th) * r * stretch, math.sin(th) * r
+                pts.append((lx + ex * math.cos(rot) - ey * math.sin(rot), ly + ex * math.sin(rot) + ey * math.cos(rot)))
+            return pts
+        t = rng.randint(-10, 8)                              # each patch a slightly different tone
+        sand = (196 + t, 172 + t, 122 + t)
+        allpts = [q for lb in lobes for q in outline(lb, 12)]
+        x0 = int(min(q[0] for q in allpts)) - 4; y0 = int(min(q[1] for q in allpts)) - 4
+        x1 = int(max(q[0] for q in allpts)) + 4; y1 = int(max(q[1] for q in allpts)) + 4
+        x0, y0 = max(0, x0), max(0, y0); x1, y1 = min(W, x1), min(H, y1)
+        if x1 - x0 < 8 or y1 - y0 < 8: continue
+        layer = pygame.Surface((x1 - x0, y1 - y0), pygame.SRCALPHA)
+        # feathered fringe first (outer, faint), then the solid sand on top
+        for grow, col, alpha in ((10, (150 + t, 150 + t, 88), 40), (6, (166 + t, 157 + t, 98), 100),
+                                 (3, (182 + t, 164 + t, 110), 180), (0, sand, 255)):
+            for lb in lobes:
+                pygame.draw.polygon(layer, col + (alpha,), [(qx - x0, qy - y0) for qx, qy in outline(lb, grow)])
+        surf.blit(layer, (x0, y0))
+        core = pygame.mask.from_surface(layer, 254)          # the solid sand only
+        area = core.count()
+        if area == 0: continue
+        lw, lh = layer.get_size()
+        def _pt():
+            """Random point on the solid sand (map coords), or None if none was found."""
+            for _try in range(30):
+                px, py = rng.randrange(lw), rng.randrange(lh)
+                if core.get_at((px, py)): return x0 + px, y0 + py
+            return None
+        for _k in range(int(area / 30)):                     # grain and gentle mottling
+            q = _pt()
+            if q is None: break
+            j = rng.randint(-18, 14)
+            pygame.draw.rect(surf, (max(0, min(255, sand[0] + j)), max(0, min(255, sand[1] + j)),
+                                    max(0, min(255, sand[2] + j))), (q[0], q[1], 2, 2))
+        for _k in range(int(area / 2500)):                   # darker damp spots
+            q = _pt()
+            if q: pygame.draw.circle(surf, (sand[0] - 13, sand[1] - 13, sand[2] - 11), q, rng.randint(3, 8))
+        for _k in range(int(area / 700)):                    # pebbles
+            q = _pt()
+            if q:
+                g = rng.randint(118, 160)
+                pygame.draw.circle(surf, (g, g - 8, g - 22), q, rng.choice((1, 1, 2)))
+        for lb in lobes:                                     # ragged edge: grass bites, stray grains
+            for qx, qy in outline(lb, 0)[::2]:
+                if not (0 <= qx < W and 0 <= qy < H): continue
+                lx_, ly_ = lb[0], lb[1]
+                d = math.hypot(qx - lx_, qy - ly_) or 1
+                ox, oy = (qx - lx_) / d, (qy - ly_) / d       # outward
+                gx, gy = int(qx + ox * 16), int(qy + oy * 16)
+                if not (0 <= gx < W and 0 <= gy < H): continue
+                if 0 <= gx - x0 < lw and 0 <= gy - y0 < lh and core.get_at((gx - x0, gy - y0)): continue
+                r_ = rng.random()
+                if r_ < 0.45:
+                    pygame.draw.circle(surf, surf.get_at((gx, gy)),
+                                       (int(qx + ox * rng.uniform(1, 4)), int(qy + oy * rng.uniform(1, 4))), rng.randint(2, 5))
+                elif r_ < 0.75:
+                    pygame.draw.rect(surf, sand, (int(qx + ox * rng.uniform(9, 18)), int(qy + oy * rng.uniform(9, 18)), 2, 2))
+        for _k in range(int(area / 3500)):                   # the odd tuft poking through
+            q = _pt()
+            if q is None: break
+            for _b in range(rng.randint(2, 3)):
+                g = rng.randint(-10, 15)
+                pygame.draw.line(surf, (60 + g, 140 + g, 40 + g), (q[0] + rng.randint(-2, 2), q[1]),
+                                 (q[0] + rng.randint(-4, 4), q[1] - rng.randint(3, 6)), 1)
+
 def build_terrain(width, height, seed=42):
     """Generate a static terrain surface (grass with subtle noise variation).
     Returns a pygame.Surface sized width×height."""
@@ -546,6 +838,7 @@ def build_terrain(width, height, seed=42):
                 (max(10,min(255,55+s)), max(10,min(255,160+s)), max(10,min(255,35+s))),
                 (bx + rng.randint(-3,3), by),
                 (bx + rng.randint(-3,3) + lean, by - bh), 1)
+    _add_sand_patches(surf, rng, width, height - TB)
     for y in range(height-TB-20, height-TB):
         d = int(((y-(height-TB-20))/20.0)*40)
         for x in range(width):
@@ -554,16 +847,611 @@ def build_terrain(width, height, seed=42):
     pygame.draw.rect(surf, UI_COLOR, (0, height-TB, width, TB))
     return surf
 
-TERRAIN_SURF = build_terrain(MAP_W, MAP_H + 150)  # +150 for toolbar strip
+TERRAIN_SURF = build_terrain(MAP_W, MAP_H + 150, seed=random.randrange(1 << 30)).convert()  # +150 for toolbar strip; convert() = display pixel format for fast blits
+_terrain_fresh = True   # the current terrain hasn't been played on yet (New Game makes a fresh one)
+
+# Highways: worn dirt paths linking the player's anthills.
+# They form one branching network (see "Highway NETWORK" below for the layout).
+# Each road gently curves; it's stored as its straight chord (used to decide
+# which way leads to a target) plus a polyline of short segments (used for
+# drawing, the speed bonus and steering). Roads are baked into a copy of the
+# terrain, so drawing them costs nothing per frame.
+#   road = (ax, ay, bx, by, ux, uy, length, (max_curve_offset, length), segments, points)
+#   segment = (sx, sy, ux, uy, length)
+_roads          = []
+_road_cells     = {}   # (cell_x, cell_y) -> segments within ROAD_ATTRACT_DIST of that cell
+_ROAD_CELL      = 40
+_roads_key      = None
+_terrain_draw   = TERRAIN_SURF   # terrain with roads painted on (or plain terrain)
+
+def _road_points(a, b):
+    """Gently curving polyline from a to b (deterministic for a given pair)."""
+    d = math.hypot(b[0]-a[0], b[1]-a[1])
+    ux, uy = (b[0]-a[0])/d, (b[1]-a[1])/d
+    px, py = -uy, ux
+    rng = random.Random(int(a[0]*7 + a[1]*13 + b[0]*17 + b[1]*19))
+    bow    = rng.choice((-1, 1)) * min(45.0, d * 0.06) * rng.uniform(0.6, 1.0)  # main bend
+    wiggle = min(14.0, d * 0.02) * rng.uniform(0.5, 1.0)                        # small S-wiggle
+    ph     = rng.uniform(0, math.tau)
+    n = max(8, int(d / 22))
+    pts = []
+    for i in range(n + 1):
+        t = i / n
+        off = bow * math.sin(math.pi * t) + wiggle * math.sin(3 * math.pi * t + ph) * math.sin(math.pi * t)
+        pts.append((a[0] + ux*d*t + px*off, a[1] + uy*d*t + py*off))
+    return pts
+
+def _rebuild_roads(hills):
+    """Rebuild everything that depends on where the player's anthills are: the
+    highway network, its lookup grid, the territory and the painted terrain."""
+    global _roads, _roads_key, _terrain_draw, _road_cells
+    pts = [(float(h.pos.x), float(h.pos.y)) for h in hills]
+    _road_cells = {}
+    _roads_key = (ROADS_ENABLED, tuple(sorted(pts)))
+    _roads = []
+    _prev_hill_n = len(_road_hill_node)
+    _road_nodes.clear(); _road_edges.clear(); _road_hill_node.clear()
+    if ROADS_ENABLED and len(pts) >= 2:
+        _build_road_network(pts)
+    # Spatial index: each grid cell lists the road segments close enough to matter,
+    # so most ants (nowhere near a road) skip the road check with one dict lookup.
+    _pad = ROAD_ATTRACT_DIST + _ROAD_CELL
+    for ax, ay, bx, by, cux, cuy, cln, bb, segs, _poly in _roads:
+        _chord = (ax, ay, cux, cuy, cln)
+        for sg in segs:
+            sx, sy, ux, uy, ln = sg
+            ex, ey = sx + ux * ln, sy + uy * ln
+            for gx in range(int((min(sx, ex) - _pad) // _ROAD_CELL), int((max(sx, ex) + _pad) // _ROAD_CELL) + 1):
+                for gy in range(int((min(sy, ey) - _pad) // _ROAD_CELL), int((max(sy, ey) + _pad) // _ROAD_CELL) + 1):
+                    _road_cells.setdefault((gx, gy), []).append((sg, _chord))
+    _update_territory(hills)
+    if len(_road_hill_node) > max(1, _prev_hill_n):
+        _push_event("Highway network extended", (215, 180, 120))
+    if not _roads:
+        _terrain_draw = TERRAIN_SURF
+        return
+    # Paint the roads straight onto a copy of the terrain: opaque soil with a
+    # ragged darker rim, so it reads as grass worn away down to the dirt.
+    surf = TERRAIN_SURF.copy()
+    rng = random.Random(4321)
+    hw = ROAD_DRAW_HALF_WIDTH
+    for road in _roads:
+        poly = road[9]
+        stamps = []                       # (x, y, nx, ny) every ~3px along the curve
+        for (sx, sy), (ex, ey) in zip(poly, poly[1:]):
+            sl = math.hypot(ex-sx, ey-sy)
+            if sl == 0: continue
+            nx, ny = -(ey-sy)/sl, (ex-sx)/sl
+            for k in range(max(1, int(sl / 3))):
+                t = k / max(1, int(sl / 3))
+                stamps.append((sx + (ex-sx)*t, sy + (ey-sy)*t, nx, ny))
+        edge_n = 0.0
+        for x, y, nx, ny in stamps:       # dark, trampled rim (ragged width)
+            edge_n = max(-2.5, min(2.5, edge_n + rng.uniform(-0.8, 0.8)))
+            pygame.draw.circle(surf, rng.choice([(92, 70, 40), (100, 76, 44), (86, 66, 38)]),
+                               (int(x), int(y)), int(hw + 2 + edge_n))
+        fill_n = 0.0
+        for x, y, nx, ny in stamps:       # bare packed soil
+            fill_n = max(-2.0, min(2.0, fill_n + rng.uniform(-0.7, 0.7)))
+            pygame.draw.circle(surf, rng.choice([(140, 106, 64), (146, 112, 68), (134, 101, 60)]),
+                               (int(x), int(y)), int(hw - 1 + fill_n))
+        for x, y, nx, ny in stamps[::2]:  # lighter, well-trodden centre
+            o = rng.uniform(-hw * 0.35, hw * 0.35)
+            pygame.draw.circle(surf, rng.choice([(160, 126, 80), (154, 120, 76)]),
+                               (int(x + nx*o), int(y + ny*o)), rng.randint(2, 4))
+        for x, y, nx, ny in stamps:       # grit, pebbles and grass creeping in at the edges
+            r = rng.random()
+            if r < 0.35:
+                o = rng.uniform(-hw + 2, hw - 2)
+                pygame.draw.circle(surf, rng.choice([(110, 84, 50), (178, 150, 108), (124, 96, 58)]),
+                                   (int(x + nx*o), int(y + ny*o)), 1)
+            elif r < 0.55:
+                side = rng.choice((-1, 1)); o = side * (hw + rng.uniform(-1, 3))
+                bx_, by_ = x + nx*o, y + ny*o
+                g = rng.randint(-12, 18)
+                pygame.draw.line(surf, (max(10, 55+g), max(10, 150+g), max(10, 35+g)),
+                                 (int(bx_), int(by_)),
+                                 (int(bx_ - nx*side*rng.uniform(2, 5) + rng.uniform(-2, 2)),
+                                  int(by_ - ny*side*rng.uniform(2, 5) + rng.uniform(-2, 2))), 1)
+    _terrain_draw = surf.convert()
+
+TERRITORY_HILL_FRAC  = 0.05   # each anthill claims a circle of this share of the map
+TERRITORY_ROAD_WIDTH = 40     # each highway claims a band this wide (px) along its curve
+_TERR_SCALE = 10              # territory is rasterised at 1/10 scale for the area count
+_territory_mm = None          # translucent minimap overlay of the territory
+_territory_mask = None        # pygame.Mask of the territory at 1/_TERR_SCALE (for point tests)
+_territory_contested = False  # an enemy anthill stands inside the territory (and cuts it down)
+TERRITORY_ENEMY_FRAC = 0.10   # a living enemy anthill inside your territory removes a circle of this share of the map
+_territory_eh_key = None      # living enemy anthill positions the territory was last computed for
+_grace_total = 0              # length of this game's grace period (for its progress bar)
+
+def _enemy_hill_key():
+    """Positions of the living enemy anthills; a change means the territory
+    has to be recomputed."""
+    return tuple(sorted((int(e.pos.x), int(e.pos.y)) for e in enemy_anthills if e.alive))
+
+def _update_territory(hills):
+    """Share of the map the colony controls: the union of
+       - the area enclosed by the highway network (convex hull of the anthills,
+         which the perimeter road runs around; needs 3+ anthills),
+       - a circle around each anthill covering TERRITORY_HILL_FRAC of the map,
+       - a TERRITORY_ROAD_WIDTH band along each highway.
+    A living enemy anthill standing inside it then cuts out a circle covering
+    TERRITORY_ENEMY_FRAC of the map. Overlaps count once. Computed by drawing the shapes onto a small mask."""
+    global _territory_frac, _territory_poly, _territory_mm, _territory_mask
+    global _territory_contested, _territory_eh_key
+    pts = sorted({(float(h.pos.x), float(h.pos.y)) for h in hills})
+    _territory_poly = []
+    _territory_eh_key = _enemy_hill_key()
+    if not pts:
+        _territory_frac = 0.0; _territory_mm = None; _territory_mask = None
+        _territory_contested = False
+        return
+    k = _TERR_SCALE
+    W, H = MAP_W // k, MAP_H // k
+    m = pygame.Surface((W, H), pygame.SRCALPHA)
+    on = (255, 255, 255, 255)
+    if ROADS_ENABLED and len(pts) >= 3:
+        def cross(o, a, b):
+            """Cross product of oa and ob (> 0 = left turn)."""
+            return (a[0]-o[0]) * (b[1]-o[1]) - (a[1]-o[1]) * (b[0]-o[0])
+        lower, upper = [], []
+        for p in pts:
+            while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0: lower.pop()
+            lower.append(p)
+        for p in reversed(pts):
+            while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0: upper.pop()
+            upper.append(p)
+        hull = lower[:-1] + upper[:-1]
+        if len(hull) >= 3:
+            pygame.draw.polygon(m, on, [(x / k, y / k) for x, y in hull])
+            _territory_poly = hull
+    r = math.sqrt(TERRITORY_HILL_FRAC * MAP_W * MAP_H / math.pi) / k
+    for x, y in pts:
+        pygame.draw.circle(m, on, (int(x / k), int(y / k)), int(r))
+    for road in _roads:
+        poly = [(q[0] / k, q[1] / k) for q in road[9]]
+        if len(poly) >= 2:
+            pygame.draw.lines(m, on, False, poly, max(1, int(TERRITORY_ROAD_WIDTH / k)))
+    # Contested ground: each living enemy anthill that stands inside your
+    # territory carves out a circle covering TERRITORY_ENEMY_FRAC of the map
+    _base = pygame.mask.from_surface(m)
+    _er = math.sqrt(TERRITORY_ENEMY_FRAC * MAP_W * MAP_H / math.pi) / k
+    _territory_contested = False
+    for ex, ey in _territory_eh_key:
+        mx_, my_ = int(ex / k), int(ey / k)
+        if 0 <= mx_ < W and 0 <= my_ < H and _base.get_at((mx_, my_)):
+            pygame.draw.circle(m, (0, 0, 0, 0), (mx_, my_), int(_er))
+            _territory_contested = True
+    _territory_mask = pygame.mask.from_surface(m) if _territory_contested else _base
+    _territory_frac = _territory_mask.count() / float(W * H)
+    if _territory_frac > game_stats.get('peak_territory', 0.0):
+        game_stats['peak_territory'] = _territory_frac
+    # minimap overlay (faint green wash)
+    tint = m.copy()
+    tint.fill((110, 230, 140, 55), special_flags=pygame.BLEND_RGBA_MULT)
+    _territory_mm = pygame.transform.smoothscale(tint, (140, 74))
+
+
+# ---------------------------------------------------------------------------
+# Highway NETWORK. Instead of a separate road between every pair of anthills,
+# roads form a branching network: anthills join one at a time (nearest first),
+# each by a road to the closest point of the network so far. Joining part-way
+# along a road splits it at a junction, so nearby highways share one trunk and
+# fork. Where the network would make two anthills travel much further than the
+# straight line (ROAD_SHORTCUT_RATIO), a direct shortcut road is added.
+#   _road_nodes     [(x, y)]            anthills and junctions
+#   _road_edges     [(u, v, length)]    one per entry in _roads (u at the road's
+#                                       first point, v at its last), arc length
+#   _road_dist[i][j] / _road_next[i][j] shortest network distance / next node
+#   _road_hill_node {(x, y): node}      anthill position -> node index
+# ---------------------------------------------------------------------------
+ROAD_JUNCTION_MIN   = 45     # a branch joins a road at least this far from its ends
+ROAD_SHORTCUT_RATIO = 1.6    # add a direct road if the network route is this much longer
+ROAD_PERIMETER_SKIP = 1.15   # perimeter: skip a side the network already follows this closely
+ROAD_EMPTY_DIST     = 230    # inside the colony, ground this far from every road counts as "open"
+ROAD_EMPTY_MIN_AREA = 30000  # an open patch at least this big (px^2) gets a diagonal road across it
+ROAD_MAX_DIAGONALS  = 6
+_road_nodes     = []
+_road_edges     = []
+_road_dist      = []
+_road_next      = []
+_road_hill_node = {}
+
+def _road_make(poly):
+    """Build a road tuple from a polyline (layout: see "road =" above)."""
+    a, b = poly[0], poly[-1]
+    d = max(1e-6, math.hypot(b[0]-a[0], b[1]-a[1]))
+    ux, uy = (b[0]-a[0])/d, (b[1]-a[1])/d
+    segs = []
+    for (sx, sy), (ex, ey) in zip(poly, poly[1:]):
+        sl = math.hypot(ex-sx, ey-sy)
+        if sl > 0: segs.append((sx, sy, (ex-sx)/sl, (ey-sy)/sl, sl))
+    _maxoff = max(abs((q[0]-a[0])*uy - (q[1]-a[1])*ux) for q in poly)
+    return (a[0], a[1], b[0], b[1], ux, uy, d, (_maxoff, d), segs, poly)
+
+def _road_arclen(road):
+    """Length of a road along its curve, in pixels."""
+    return sum(sg[4] for sg in road[8])
+
+def _road_add(u, v, poly):
+    """Add a road from node u to node v following the points in poly."""
+    r = _road_make(poly)
+    _roads.append(r); _road_edges.append((u, v, _road_arclen(r)))
+
+def _road_split(ei, k, cx, cy):
+    """Split road ei at point (cx, cy) on its segment k; returns the junction node."""
+    u, v, _ = _road_edges[ei]
+    poly = _roads[ei][9]
+    j = len(_road_nodes); _road_nodes.append((cx, cy))
+    p1 = poly[:k + 1] + [(cx, cy)]
+    p2 = [(cx, cy)] + poly[k + 1:]
+    r1 = _road_make(p1); _roads[ei] = r1; _road_edges[ei] = (u, j, _road_arclen(r1))
+    _road_add(j, v, p2)
+    return j
+
+def _road_graph():
+    """All-pairs shortest network distances (Floyd-Warshall; only a few dozen nodes)."""
+    global _road_dist, _road_next
+    n = len(_road_nodes); INF = 1e18
+    D = [[INF] * n for _ in range(n)]; N = [[-1] * n for _ in range(n)]
+    for i in range(n): D[i][i] = 0.0; N[i][i] = i
+    for u, v, L in _road_edges:
+        if L < D[u][v]:
+            D[u][v] = D[v][u] = L; N[u][v] = v; N[v][u] = u
+    for k in range(n):
+        Dk = D[k]
+        for i in range(n):
+            Di = D[i]; dik = Di[k]
+            if dik >= INF: continue
+            Ni = N[i]
+            for j in range(n):
+                nd = dik + Dk[j]
+                if nd < Di[j]:
+                    Di[j] = nd; Ni[j] = Ni[k]
+    _road_dist, _road_next = D, N
+
+def _road_path(i, j):
+    """Node indices from i to j along the network (inclusive)."""
+    if i == j: return [i]
+    if _road_next[i][j] < 0: return None
+    out = [i]
+    while i != j:
+        i = _road_next[i][j]; out.append(i)
+    return out
+
+def _road_closest_seg(road, x, y):
+    """(distance, arc_length, cx, cy, segment_index) of the point on road nearest (x, y)."""
+    best = None; s0 = 0.0
+    for k, (sx, sy, ux, uy, ln) in enumerate(road[8]):
+        t = (x - sx) * ux + (y - sy) * uy
+        t = 0.0 if t < 0 else (ln if t > ln else t)
+        cx, cy = sx + ux * t, sy + uy * t
+        d = math.hypot(x - cx, y - cy)
+        if best is None or d < best[0]:
+            best = (d, s0 + t, cx, cy, k)
+        s0 += ln
+    return best
+
+def _build_road_network(pts):
+    """Fill _roads, _road_nodes, _road_edges and _road_hill_node for anthills at
+    pts: a branching tree first, then the perimeter road, diagonals across open
+    ground, and direct shortcuts (see the notes above)."""
+    pts = sorted(set(pts))
+    cx_ = sum(p[0] for p in pts) / len(pts); cy_ = sum(p[1] for p in pts) / len(pts)
+    start = min(pts, key=lambda p: (p[0]-cx_)**2 + (p[1]-cy_)**2)
+    _road_nodes.append(start); _road_hill_node[start] = 0
+    left = [p for p in pts if p != start]
+    while left:
+        # the unconnected anthill closest to the network (to a node or anywhere on a road)
+        best = None
+        for p in left:
+            for ni, q in enumerate(_road_nodes):
+                if q in _road_hill_node:
+                    d = math.hypot(p[0]-q[0], p[1]-q[1])
+                    if best is None or d < best[0]: best = (d, p, ("node", ni))
+            for ei, r in enumerate(_roads):
+                c = _road_closest_seg(r, p[0], p[1])
+                L = _road_edges[ei][2]
+                if ROAD_JUNCTION_MIN < c[1] < L - ROAD_JUNCTION_MIN and (best is None or c[0] < best[0]):
+                    best = (c[0], p, ("edge", ei, c[4], c[2], c[3]))
+        d, p, how = best
+        left.remove(p)
+        pn = len(_road_nodes); _road_nodes.append(p); _road_hill_node[p] = pn
+        if how[0] == "node":
+            q = _road_nodes[how[1]]; tn = how[1]
+        else:
+            tn = _road_split(how[1], how[2], how[3], how[4]); q = _road_nodes[tn]
+        if math.hypot(p[0]-q[0], p[1]-q[1]) >= 1:
+            _road_add(pn, tn, _road_points(p, q))
+    # Perimeter road: join neighbouring anthills around the outside of the colony
+    # (its convex hull), unless the network already runs nearly straight between them
+    _road_graph()
+    if len(pts) >= 3:
+        def _cross(o, a, b):
+            """Cross product of oa and ob (> 0 = left turn)."""
+            return (a[0]-o[0]) * (b[1]-o[1]) - (a[1]-o[1]) * (b[0]-o[0])
+        lower, upper = [], []
+        for p in pts:                       # pts is sorted; keep collinear hills as corners
+            while len(lower) >= 2 and _cross(lower[-2], lower[-1], p) < 0: lower.pop()
+            lower.append(p)
+        for p in reversed(pts):
+            while len(upper) >= 2 and _cross(upper[-2], upper[-1], p) < 0: upper.pop()
+            upper.append(p)
+        hull = lower[:-1] + upper[:-1]
+        if len(set(hull)) >= 3:
+            for i in range(len(hull)):
+                pa, pb = hull[i], hull[(i + 1) % len(hull)]
+                if pa == pb: continue
+                na, nb = _road_hill_node[pa], _road_hill_node[pb]
+                d = math.hypot(pa[0]-pb[0], pa[1]-pb[1])
+                if _road_dist[na][nb] <= d * ROAD_PERIMETER_SKIP:
+                    continue
+                a_, b_ = sorted((pa, pb))
+                _road_add(_road_hill_node[a_], _road_hill_node[b_], _road_points(a_, b_))
+                _road_graph()
+            for _ in range(ROAD_MAX_DIAGONALS):
+                if not _road_add_diagonal(hull):
+                    break
+    # Shortcuts where the network detour is much longer than going straight
+    hills = list(_road_hill_node.items())
+    pairs = []
+    for i in range(len(hills)):
+        for j in range(i + 1, len(hills)):
+            (pa, na), (pb, nb) = hills[i], hills[j]
+            pairs.append((math.hypot(pa[0]-pb[0], pa[1]-pb[1]), pa, na, pb, nb))
+    pairs.sort()
+    for d, pa, na, pb, nb in pairs:
+        if d < 1 or _road_dist[na][nb] <= d * ROAD_SHORTCUT_RATIO:
+            continue
+        ux, uy = (pb[0]-pa[0])/d, (pb[1]-pa[1])/d
+        if any(c not in (pa, pb) and 0 < (c[0]-pa[0])*ux + (c[1]-pa[1])*uy < d
+               and abs((c[0]-pa[0])*uy - (c[1]-pa[1])*ux) < 60 for c in _road_hill_node):
+            continue          # would run through another anthill
+        a_, b_ = sorted((pa, pb))
+        _road_add(_road_hill_node[a_], _road_hill_node[b_], _road_points(a_, b_))
+        _road_graph()
+
+def _seg_cross(p1, p2, p3, p4):
+    """True if segment p1-p2 properly crosses segment p3-p4."""
+    def o(a, b, c):
+        """Which side of the line a-b the point c is on (sign)."""
+        return (b[0]-a[0]) * (c[1]-a[1]) - (b[1]-a[1]) * (c[0]-a[0])
+    d1, d2 = o(p3, p4, p1), o(p3, p4, p2)
+    d3, d4 = o(p1, p2, p3), o(p1, p2, p4)
+    return ((d1 > 0) != (d2 > 0)) and ((d3 > 0) != (d4 > 0)) and d1 and d2 and d3 and d4
+
+def _road_add_diagonal(hull):
+    """Find the biggest open patch inside the colony (ground more than
+    ROAD_EMPTY_DIST from every road) and, if it's big enough, cut a road across
+    it between two network nodes on its edge. Returns True if a road was added."""
+    k = 10
+    W, H = MAP_W // k, MAP_H // k
+    inside = pygame.Surface((W, H), pygame.SRCALPHA)
+    pygame.draw.polygon(inside, (255, 255, 255, 255), [(x / k, y / k) for x, y in hull])
+    band = pygame.Surface((W, H), pygame.SRCALPHA)
+    rr = max(1, int(ROAD_EMPTY_DIST / k))
+    for r in _roads:
+        pl = [(q[0] / k, q[1] / k) for q in r[9]]
+        for q in pl[::2] + [pl[-1]]:
+            pygame.draw.circle(band, (255, 255, 255, 255), (int(q[0]), int(q[1])), rr)
+    m = pygame.mask.from_surface(inside)
+    m.erase(pygame.mask.from_surface(band), (0, 0))
+    comps = m.connected_components()
+    if not comps:
+        return False
+    big = max(comps, key=lambda c: c.count())
+    if big.count() * k * k < ROAD_EMPTY_MIN_AREA:
+        return False
+    cx, cy = big.centroid(); cx *= k; cy *= k
+    # candidate: the straight line between two nodes passing closest to the patch's
+    # centre, not crossing any existing road and not running through an anthill
+    hills = list(_road_hill_node.keys())
+    # directions of the roads already leaving each node (to avoid near-parallel starts)
+    _dirs = {}
+    for (u, v, _L), r in zip(_road_edges, _roads):
+        pl = r[9]
+        for node, q0, q1 in ((u, pl[0], pl[min(3, len(pl)-1)]), (v, pl[-1], pl[max(-4, -len(pl))])):
+            _dirs.setdefault(node, []).append(math.atan2(q1[1]-q0[1], q1[0]-q0[0]))
+    def _clear_of(node, ang):
+        """True if no road already leaves node within 30 degrees of ang."""
+        for a2 in _dirs.get(node, ()):
+            d = abs((ang - a2 + math.pi) % math.tau - math.pi)
+            if d < math.radians(30):
+                return False
+        return True
+    best = None
+    n = len(_road_nodes)
+    for i in range(n):
+        a = _road_nodes[i]
+        for j in range(i + 1, n):
+            b = _road_nodes[j]
+            L = math.hypot(b[0]-a[0], b[1]-a[1])
+            if L < 150: continue
+            ux, uy = (b[0]-a[0]) / L, (b[1]-a[1]) / L
+            t = (cx-a[0]) * ux + (cy-a[1]) * uy
+            if not (0.2 * L < t < 0.8 * L): continue
+            off = abs((cx-a[0]) * uy - (cy-a[1]) * ux)
+            if off > 120 or (best is not None and off >= best[0]): continue
+            if _road_dist[i][j] < L * 1.25: continue          # the network already goes that way
+            _ang = math.atan2(uy, ux)
+            if not (_clear_of(i, _ang) and _clear_of(j, _ang + math.pi)): continue
+            if any(c not in (a, b) and 0 < (c[0]-a[0])*ux + (c[1]-a[1])*uy < L
+                   and abs((c[0]-a[0])*uy - (c[1]-a[1])*ux) < 60 for c in hills):
+                continue
+            crosses = False
+            for r in _roads:
+                pl = r[9]
+                for q1, q2 in zip(pl[::2], pl[2::2] + [pl[-1]]):
+                    if _seg_cross(a, b, q1, q2):
+                        crosses = True; break
+                if crosses: break
+            if crosses: continue
+            best = (off, i, j)
+    if best is None:
+        return False
+    _, i, j = best
+    a_, b_ = sorted((_road_nodes[i], _road_nodes[j]))
+    ia, ib = (i, j) if _road_nodes[i] == a_ else (j, i)
+    _road_add(ia, ib, _road_points(a_, b_))
+    _road_graph()
+    return True
+
+def _road_net_dist(ei, s, ej, t):
+    """Network distance from arc position s on road ei to arc position t on road ej,
+    and the node path between them ([] if they're on the same road)."""
+    if ei == ej:
+        return abs(t - s), []
+    ui, vi, Li = _road_edges[ei]; uj, vj, Lj = _road_edges[ej]
+    best = (1e18, None, None)
+    for a, da in ((ui, s), (vi, Li - s)):
+        for b, db in ((uj, t), (vj, Lj - t)):
+            c = da + _road_dist[a][b] + db
+            if c < best[0]: best = (c, a, b)
+    if best[1] is None:
+        return 1e18, []
+    return best[0], (_road_path(best[1], best[2]) or [])
+
+def _road_candidates(x, y, k=3):
+    """The k roads nearest (x, y): [(distance, arc, cx, cy, road_index)]."""
+    c = []
+    for ei, r in enumerate(_roads):
+        d, arc, cx, cy, _k = _road_closest_seg(r, x, y)
+        c.append((d, arc, cx, cy, ei))
+    c.sort()
+    return c[:k]
+
+def _choose_home(px, py, current=None):
+    """Anthill a food carrier at (px, py) should head for: the nearest one, unless
+    walking onto the highway network and riding it to another anthill is quicker
+    by at least ROAD_ROUTE_GAIN (costs in walking-distance units). The carrier's
+    current choice is kept unless another is clearly (15%) better, so it doesn't
+    flip back and forth between two nearly equal homes."""
+    nearest = min(anthills, key=lambda h: (h.pos.x - px) ** 2 + (h.pos.y - py) ** 2)
+    ramps = _road_candidates(px, py) if _roads else []
+    costs = {}
+    for h in anthills:
+        walk = math.hypot(h.pos.x - px, h.pos.y - py)
+        c = walk * ROAD_ROUTE_GAIN if h is nearest else walk
+        hn = _road_hill_node.get((float(h.pos.x), float(h.pos.y))) if _roads else None
+        if hn is not None:
+            for d, arc, cx, cy, ei in ramps:
+                u, v, L = _road_edges[ei]
+                ride = min(arc + _road_dist[u][hn], (L - arc) + _road_dist[v][hn])
+                c = min(c, d + ride / ROAD_SPEED_MULT)
+        costs[h] = c
+    best = min(costs, key=costs.get)
+    if current is not None and current in costs and costs[current] <= costs[best] * 1.15 + 20:
+        return current
+    return best
+
+def _plan_road_route(px, py, dx, dy):
+    """Best highway route from (px,py) to (dx,dy) through the network:
+    [waypoints, stage] where waypoints = [on-ramp, junctions..., off-ramp] and
+    stage is the index of the waypoint being headed for (0 = walking to the
+    on-ramp). None if walking straight is about as quick (ROAD_ROUTE_GAIN)."""
+    direct = math.hypot(dx - px, dy - py)
+    best, best_cost = None, direct * ROAD_ROUTE_GAIN
+    ins = _road_candidates(px, py); outs = _road_candidates(dx, dy)
+    for ed, earc, ex, ey, ei in ins:
+        for xd, xarc, xx, xy, xi in outs:
+            ride, path = _road_net_dist(ei, earc, xi, xarc)
+            if ride < ROAD_MIN_TRIP: continue
+            cost = ed + ride / ROAD_SPEED_MULT + xd
+            if cost < best_cost:
+                wps = [(ex, ey)] + [_road_nodes[n] for n in path] + [(xx, xy)]
+                best, best_cost = [wps, 0], cost
+    return best
+
+def _poly_slice(road, s0, s1):
+    """Points along a road from arc position s0 to s1 (reversed if s1 < s0)."""
+    rev = s1 < s0
+    a, b = (s1, s0) if rev else (s0, s1)
+    out = []; acc = 0.0
+    for sx, sy, ux, uy, ln in road[8]:
+        e0, e1 = acc, acc + ln
+        if e1 >= a and e0 <= b:
+            t0 = max(a, e0) - e0; t1 = min(b, e1) - e0
+            p0 = (sx + ux * t0, sy + uy * t0); p1 = (sx + ux * t1, sy + uy * t1)
+            if not out or math.hypot(out[-1][0]-p0[0], out[-1][1]-p0[1]) > 0.5: out.append(p0)
+            out.append(p1)
+        acc = e1
+    return out[::-1] if rev else out
+
+def _road_route_polyline(px, py, dx, dy):
+    """Like _plan_road_route but returns the exact path along the highways:
+    [on-ramp, ..., off-ramp] following each road's curve, or None."""
+    direct = math.hypot(dx - px, dy - py)
+    best, best_cost = None, direct * ROAD_ROUTE_GAIN
+    for ed, earc, ex, ey, ei in _road_candidates(px, py):
+        for xd, xarc, xx, xy, xi in _road_candidates(dx, dy):
+            ride, path = _road_net_dist(ei, earc, xi, xarc)
+            if ride < ROAD_MIN_TRIP: continue
+            cost = ed + ride / ROAD_SPEED_MULT + xd
+            if cost < best_cost:
+                best, best_cost = (ei, earc, xi, xarc, path), cost
+    if best is None:
+        return None
+    ei, earc, xi, xarc, path = best
+    if ei == xi or not path:
+        return _poly_slice(_roads[ei], earc, xarc)
+    pts = []
+    u, v, L = _road_edges[ei]
+    pts += _poly_slice(_roads[ei], earc, 0.0 if path[0] == u else L)
+    for n1, n2 in zip(path, path[1:]):
+        k = min((k for k, (a, b, _l) in enumerate(_road_edges) if {a, b} == {n1, n2}),
+                key=lambda k: _road_edges[k][2])
+        a, b, Lk = _road_edges[k]
+        pts += _poly_slice(_roads[k], 0.0, Lk) if a == n1 else _poly_slice(_roads[k], Lk, 0.0)
+    u2, v2, L2 = _road_edges[xi]
+    pts += _poly_slice(_roads[xi], 0.0 if path[-1] == u2 else L2, xarc)
+    return pts
+
+def _road_near(x, y):
+    """Nearest highway point to (x, y): (distance, seg_ux, seg_uy, closest_x,
+    closest_y, (chord_ax, chord_ay, chord_ux, chord_uy, chord_len)) or None."""
+    cand = _road_cells.get((int(x) // _ROAD_CELL, int(y) // _ROAD_CELL))
+    if not cand:
+        return None
+    best = None; bd = 1e18
+    for (sx, sy, ux, uy, ln), chord in cand:
+        t = (x - sx) * ux + (y - sy) * uy
+        t = 0.0 if t < 0 else (ln if t > ln else t)
+        cx, cy = sx + ux * t, sy + uy * t
+        d2 = (x - cx) * (x - cx) + (y - cy) * (y - cy)
+        if d2 < bd:
+            bd = d2; best = (cx, cy, ux, uy, chord)
+    cx, cy, ux, uy, chord = best
+    return (math.sqrt(bd), ux, uy, cx, cy, chord)
 
 # ===========================================================================
 # PHEROMONE GRID initialisation and slider defaults
 # ===========================================================================
 pheromone_grid = [[0.0]*ROWS for _ in range(COLS)]
 
-pheromone_influence = 0.73
-deposit_strength    = 0.54
-evap_rate           = 0.99108
+# Defaults tuned by simulated foraging runs (see PHEROMONE_DEFAULTS)
+PHEROMONE_DEFAULTS  = (0.90, 2.00, 0.997)   # (scent influence, deposit strength, evaporation)
+pheromone_influence, deposit_strength, evap_rate = PHEROMONE_DEFAULTS
+
+# Slider ranges — wider than the defaults so players can push trails further either way.
+SCENT_MAX   = 1.25     # influence; 1.25 means ants steer fully by scent (0.8 x 1.25 = 1.0)
+DEPOSIT_MAX = 4.0      # deposit strength
+# Evaporation slider is logarithmic in trail half-life (in evaporation steps of 2 frames):
+# left = trails fade in under a second, right = trails linger about a minute.
+_EVAP_HL_MIN = math.log(0.5) / math.log(0.970)    # ~23 steps  (evap 0.970)
+_EVAP_HL_MAX = 2000.0                             # ~67 s      (evap ~0.99965)
+
+def _evap_from_slider(t):
+    """Evaporation factor for a slider position t (0..1)."""
+    t = max(0.0, min(1.0, t))
+    hl = _EVAP_HL_MIN * (_EVAP_HL_MAX / _EVAP_HL_MIN) ** t
+    return 0.5 ** (1.0 / hl)
+
+def _slider_from_evap(ev):
+    """Slider position (0..1) for an evaporation factor; undoes _evap_from_slider."""
+    ev = max(0.5, min(0.999999, ev))
+    hl = math.log(0.5) / math.log(ev)
+    return max(0.0, min(1.0, math.log(hl / _EVAP_HL_MIN) / math.log(_EVAP_HL_MAX / _EVAP_HL_MIN)))
 
 toolbar_y      = SCREEN_HEIGHT - 150
 scent_slider   = pygame.Rect(1100, toolbar_y + 61, 80, 10)
@@ -578,6 +1466,7 @@ tech_tree_rects = {}
 # ===========================================================================
 class Food:
     """A food source on the map. Ants gather from it until depleted."""
+    _taken = False  # class default — aphid farms build Food via __new__ (skips __init__)
     _STYLES = [
         ((60,200,60),  (160,255,140), (40,120,30)),
         ((240,200,40), (255,240,160), (120,90,20)),
@@ -588,12 +1477,14 @@ class Food:
     def __init__(self, source_pos):
         offset = pygame.Vector2(random.uniform(-30,30), random.uniform(-30,30))
         self.pos = source_pos + offset
+        self._taken = False  # set when eaten/picked up (spatial grid may lag a frame)
         rng = random.Random(int(self.pos.x*73 + self.pos.y*37))
         self._style     = rng.choice(Food._STYLES)
         self._rng_seed  = rng.randint(0, 99999)
-        self._surf      = self._build_surface()
+        self._surf      = self._build_surface().convert_alpha()
 
     def _build_surface(self):
+        """Draw this item once, in a style and shape picked from its position."""
         S  = 18
         cx = cy = S // 2
         surf = pygame.Surface((S, S), pygame.SRCALPHA)
@@ -684,6 +1575,7 @@ class Leaf:
         self.col_vein = tuple(max(0, c - 40) for c in self.col)
 
     def _build_surface(self):
+        """Draw the leaf once."""
         S = (LEAF_RADIUS + 4) * 2
         surf = pygame.Surface((S, S), pygame.SRCALPHA)
         cx = cy = S // 2
@@ -708,6 +1600,7 @@ class Leaf:
         return surf
 
     def update(self):
+        """Drift down until the leaf lands at rest_y."""
         if self.falling:
             self.y       += LEAF_FALL_SPEED
             self.x       += self.wobble
@@ -838,7 +1731,6 @@ class Leaf:
 # while at least one aphid farmer is alive. Aphid farmers patrol nearby.
 # ===========================================================================
 class AphidFarm:
-    """Player-placed structure that generates passive food while an Aphid Farmer is alive."""
     """Permanent structure placed by the player. Produces food while an aphid
     farmer is alive. Maintains its own stock of honeydew food items displayed
     above the mound; ants collect them like normal food."""
@@ -850,7 +1742,7 @@ class AphidFarm:
         self.pos        = pygame.Vector2(x, y)
         self.timer      = APHID_FARM_SPAWN_INTERVAL // 2
         self.farm_foods = []   # Food items sitting on this farm
-        self._surf      = self._build_surface()
+        self._surf      = self._build_surface().convert_alpha()
         # Pre-compute fixed display positions for up to MAX_STOCK items (arc above mound)
         self._food_slots = []
         for i in range(self.MAX_STOCK):
@@ -860,15 +1752,131 @@ class AphidFarm:
             fy = self.pos.y + math.sin(angle) * r - APHID_FARM_RADIUS * 0.4
             self._food_slots.append(pygame.Vector2(fx, fy))
 
+    # Library of farm artwork: APHID_FARM_VARIANTS host plants, each drawn once and
+    # shared. A farm's variant comes from its position, like the anthill mounds.
+    APHID_FARM_VARIANTS = 6
+    _lib = {}
+
     def _build_surface(self):
-        S = APHID_FARM_RADIUS * 2 + 4
-        surf = pygame.Surface((S, S), pygame.SRCALPHA)
+        """Artwork for this farm's variant (also sets its greyed-out version)."""
+        v = ((int(round(self.pos.x)) * 83492791) ^ (int(round(self.pos.y)) * 2971215073)) % self.APHID_FARM_VARIANTS
+        if v not in AphidFarm._lib:
+            surf = AphidFarm._draw_variant(v).convert_alpha()
+            grey = surf.copy()
+            _g = pygame.Surface(grey.get_size(), pygame.SRCALPHA); _g.fill((80, 80, 80, 140))
+            grey.blit(_g, (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
+            AphidFarm._lib[v] = (surf, grey)
+        self._grey_surf = AphidFarm._lib[v][1]
+        return AphidFarm._lib[v][0]
+
+    @staticmethod
+    def _draw_variant(v):
+        """A small host plant seen from above: trampled soil patch, 3-6 leaves with
+        veins, colonies of aphids along the midribs and glossy honeydew specks.
+        Drawn at 2x and smooth-scaled down."""
+        rng = random.Random(5101 + v * 7349)
+        k  = 2
+        R  = APHID_FARM_RADIUS * k
+        S  = int(R * 2.5)
         cx = cy = S // 2
-        pygame.draw.circle(surf, (80, 160, 60),   (cx,   cy),   APHID_FARM_RADIUS)
-        pygame.draw.circle(surf, (110, 200, 80),  (cx-4, cy-4), int(APHID_FARM_RADIUS * 0.65))
-        pygame.draw.circle(surf, (150, 230, 110), (cx-6, cy-6), int(APHID_FARM_RADIUS * 0.35))
-        pygame.draw.circle(surf, (50, 120, 40), (cx, cy), APHID_FARM_RADIUS, 2)
-        return surf
+        surf = pygame.Surface((S, S), pygame.SRCALPHA)
+        # soft shadow + irregular soil / moss patch
+        for i in range(5):
+            sh = pygame.Surface((S, S), pygame.SRCALPHA)
+            pygame.draw.ellipse(sh, (0, 0, 0, 14), (cx - R*1.05 - i*2 + 6, cy - R*0.9 - i*2 + 9, R*2.1 + i*4, R*1.8 + i*4))
+            surf.blit(sh, (0, 0))
+        soil_h = rng.choice([(96, 74, 46), (88, 70, 44), (104, 80, 50)])
+        pts = []
+        harm = [(h, rng.uniform(0.03, 0.08), rng.uniform(0, math.tau)) for h in (2, 3, 5)]
+        for i in range(48):
+            t = i / 48 * math.tau
+            r = R * 0.95 * (1 + sum(a * math.sin(h*t + p) for h, a, p in harm))
+            pts.append((cx + math.cos(t) * r, cy + math.sin(t) * r * 0.9))
+        pygame.draw.polygon(surf, soil_h, pts)
+        for _ in range(260):                                      # soil grains + moss tufts
+            a = rng.uniform(0, math.tau); d = math.sqrt(rng.random()) * R * 0.92
+            x, y = cx + math.cos(a)*d, cy + math.sin(a)*d*0.9
+            if rng.random() < 0.22:
+                pygame.draw.circle(surf, rng.choice([(70, 120, 50), (84, 136, 58), (62, 108, 44)]), (int(x), int(y)), rng.randint(2, 4))
+            else:
+                pygame.draw.circle(surf, rng.choice([(120, 94, 60), (76, 58, 36), (110, 86, 54)]), (int(x), int(y)), 1)
+        # host plant leaves
+        hue = rng.choice([((58, 128, 48), (86, 164, 66), (128, 196, 92)),
+                          ((66, 122, 40), (98, 160, 58), (142, 194, 84)),
+                          ((50, 118, 64), (74, 152, 88), (120, 190, 120))])
+        n_leaves = rng.randint(3, 6)
+        base_ang = rng.uniform(0, math.tau)
+        leaves = []
+        for i in range(n_leaves):
+            ang = base_ang + i * math.tau / n_leaves + rng.uniform(-0.35, 0.35)
+            ln  = R * rng.uniform(0.74, 1.0)
+            wd  = ln * rng.uniform(0.30, 0.42)
+            leaves.append((ang, ln, wd))
+        def leaf_poly(ang, ln, wd, shrink=1.0):
+            """Outline of a plant leaf pointing along ang; shrink < 1 gives the inner part."""
+            ux, uy = math.cos(ang), math.sin(ang); px, py = -uy, ux
+            poly = []
+            for j in range(13):
+                t = j / 12
+                w = math.sin(math.pi * t) ** 0.8 * wd * 0.5 * shrink
+                poly.append((cx + ux*ln*t*shrink + px*w, cy + uy*ln*t*shrink + py*w))
+            for j in range(12, -1, -1):
+                t = j / 12
+                w = math.sin(math.pi * t) ** 0.8 * wd * 0.5 * shrink
+                poly.append((cx + ux*ln*t*shrink - px*w, cy + uy*ln*t*shrink - py*w))
+            return poly
+        for ang, ln, wd in leaves:                                # leaf shadow
+            sh = pygame.Surface((S, S), pygame.SRCALPHA)
+            pygame.draw.polygon(sh, (0, 0, 0, 50), [(x + 3*k, y + 3*k) for x, y in leaf_poly(ang, ln, wd)])
+            surf.blit(sh, (0, 0))
+        for ang, ln, wd in leaves:
+            pygame.draw.polygon(surf, hue[0], leaf_poly(ang, ln, wd))
+            pygame.draw.polygon(surf, hue[1], leaf_poly(ang, ln, wd, 0.86))
+            ux, uy = math.cos(ang), math.sin(ang); px, py = -uy, ux
+            # midrib and side veins
+            pygame.draw.line(surf, hue[2], (cx, cy), (cx + ux*ln*0.92, cy + uy*ln*0.92), k)
+            for j in range(1, 5):
+                t = j / 5
+                bx, by = cx + ux*ln*t, cy + uy*ln*t
+                for sgn in (-1, 1):
+                    ex = bx + (ux*0.35 + px*sgn*0.6) * wd * 0.55 * math.sin(math.pi*t)
+                    ey = by + (uy*0.35 + py*sgn*0.6) * wd * 0.55 * math.sin(math.pi*t)
+                    pygame.draw.line(surf, hue[2], (bx, by), (ex, ey), 1)
+            # a little leaf damage on some leaves
+            if rng.random() < 0.4:
+                t = rng.uniform(0.4, 0.8); sgn = rng.choice((-1, 1))
+                hx_ = cx + ux*ln*t + px*sgn*wd*0.25; hy_ = cy + uy*ln*t + py*sgn*wd*0.25
+                pygame.draw.circle(surf, soil_h, (int(hx_), int(hy_)), int(wd * 0.12))
+        # central stem
+        pygame.draw.circle(surf, (78, 112, 46), (cx, cy), int(4.5 * k))
+        pygame.draw.circle(surf, (108, 150, 66), (cx - k, cy - k), int(2.5 * k))
+        # aphid colonies along midribs
+        aphid_cols = rng.choice([[(176, 214, 96), (196, 228, 120), (152, 196, 80)],
+                                 [(206, 214, 110), (222, 230, 140), (180, 196, 92)],
+                                 [(150, 206, 120), (178, 224, 146), (128, 186, 100)]])
+        for ang, ln, wd in leaves:
+            ux, uy = math.cos(ang), math.sin(ang); px, py = -uy, ux
+            for _ in range(rng.randint(4, 9)):
+                t = rng.uniform(0.15, 0.8); off = rng.uniform(-0.22, 0.22) * wd
+                ax, ay = cx + ux*ln*t + px*off, cy + uy*ln*t + py*off
+                a_ang = ang + rng.uniform(-0.6, 0.6) + (math.pi if rng.random() < 0.5 else 0)
+                al, aw = rng.uniform(3.0, 4.0) * k, rng.uniform(2.0, 2.7) * k
+                body = pygame.Surface((int(al*2)+2, int(al*2)+2), pygame.SRCALPHA)
+                bc = body.get_width() // 2
+                col = rng.choice(aphid_cols)
+                pygame.draw.ellipse(body, (40, 70, 30, 120), (bc - al/2 + 1, bc - aw/2 + 1, al, aw))
+                pygame.draw.ellipse(body, col, (bc - al/2, bc - aw/2, al, aw))
+                pygame.draw.circle(body, tuple(min(255, c + 30) for c in col), (int(bc - al*0.12), int(bc - aw*0.15)), max(1, int(aw*0.22)))
+                pygame.draw.circle(body, (40, 50, 30), (int(bc + al*0.42), bc), max(1, k // 2 + 0))  # head
+                body = pygame.transform.rotate(body, -math.degrees(a_ang))
+                surf.blit(body, (int(ax - body.get_width()/2), int(ay - body.get_height()/2)))
+        # glossy honeydew specks
+        for _ in range(rng.randint(8, 14)):
+            a = rng.uniform(0, math.tau); d = rng.uniform(0.2, 0.85) * R
+            x, y = cx + math.cos(a)*d, cy + math.sin(a)*d*0.9
+            pygame.draw.circle(surf, (200, 150, 230), (int(x), int(y)), k + 1)
+            pygame.draw.circle(surf, (245, 225, 255), (int(x - k*0.5), int(y - k*0.5)), max(1, k // 2))
+        return pygame.transform.smoothscale(surf, (S // k, S // k))
 
     def _make_food(self, slot_pos):
         """Create a honeydew Food item at a given slot position."""
@@ -892,9 +1900,9 @@ class AphidFarm:
         self.timer -= 1
         if self.timer <= 0 and len(self.farm_foods) < self.MAX_STOCK:
             self.timer = APHID_FARM_SPAWN_INTERVAL + random.randint(-30, 30)
-            # Find the first unoccupied slot
-            occupied = {id(f.pos) for f in self.farm_foods}
-            slot = self._food_slots[len(self.farm_foods)]
+            # Use the first unoccupied slot (any item may have been collected)
+            occupied = {(f.pos.x, f.pos.y) for f in self.farm_foods}
+            slot = next(p for p in self._food_slots if (p.x, p.y) not in occupied)
             new_food = self._make_food(slot)
             self.farm_foods.append(new_food)
             foods.append(new_food)
@@ -924,16 +1932,14 @@ class AphidFarm:
                     e.y = max(5, min(MAP_H - 5, e.y))
 
     def draw(self, surface, has_farmer=True):
+        """Draw the farm and its honeydew (greyed out and empty with no Aphid Farmer)."""
         # Draw the mound — grey tint when no aphid farmer is tending it
         if has_farmer:
             surface.blit(self._surf, (int(self.pos.x - cam_x) - self._surf.get_width()//2,
                                        int(self.pos.y - cam_y) - self._surf.get_height()//2))
         else:
-            # Draw greyed-out version
-            _gs = self._surf.copy()
-            _grey = pygame.Surface(_gs.get_size(), pygame.SRCALPHA)
-            _grey.fill((80, 80, 80, 140))
-            _gs.blit(_grey, (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
+            # Greyed-out version (cached alongside the colour artwork)
+            _gs = getattr(self, "_grey_surf", None) or self._surf
             surface.blit(_gs, (int(self.pos.x - cam_x) - _gs.get_width()//2,
                                 int(self.pos.y - cam_y) - _gs.get_height()//2))
         # Only draw food when farmer is alive
@@ -943,12 +1949,15 @@ class AphidFarm:
 
 
 # ===========================================================================
-# BIRD — a small finch or junco that flies in occasionally to eat corpses.
-# Eats ~50% of dead ants and 100% of dead beetles/caterpillars.
+# BIRD — a large junco that flies in occasionally to eat corpses.
+# Hops from corpse to corpse, eating every dead ant, beetle and caterpillar
+# within BIRD_EAT_RADIUS at each stop.
 # Has unlimited health; all ants and enemies flee from it.
 # Enters from a random screen edge, wanders eating, then exits.
 # ===========================================================================
 class Bird:
+    """A visiting junco: enters from a map edge, hops between corpses eating
+    them, then leaves. It can't be hurt, and ants and enemies flee from it."""
     # (body_dark, body_light, belly, beak)
     STYLES = [
         ((50, 50, 65),   (90, 90, 110),  (220, 210, 200), (80, 60, 40)),   # dark-eyed junco
@@ -974,6 +1983,7 @@ class Bird:
         self.state       = "entering"
 
     def _pick_target(self, dead_ants, dead_enemies):
+        """Nearest corpse it can eat, or a random spot if there are none."""
         targets = []
         for da in dead_ants:
             targets.append((self.pos.distance_to(da.pos), pygame.Vector2(da.pos)))
@@ -987,6 +1997,7 @@ class Bird:
                               random.randint(100,MAP_H-100))
 
     def _start_exit(self):
+        """Head for the map edge opposite the one it came in by."""
         opp = {'top':'bottom','bottom':'top','left':'right','right':'left'}
         edge = opp.get(self._entry_edge, random.choice(('top','bottom','left','right')))
         if   edge == 'top':    self.target = pygame.Vector2(self.pos.x, -80)
@@ -996,10 +2007,11 @@ class Bird:
         self.state = "exiting"
 
     def update(self, dead_ants, dead_enemies):
+        """Move toward the target, peck at corpses, and leave when the visit is over."""
         if not self.alive: return
         self.hop_phase += 0.18
 
-        # While pecking: eat exactly one nearby corpse on the last peck frame, then move on
+        # While pecking: count down, eat what's in reach on the last frame, then move on
         if self.peck_timer > 0:
             self.peck_timer -= 1
             if self.peck_timer == 0:   # eat on the last frame of the peck
@@ -1204,7 +2216,7 @@ class DeadEnemy:
         self.death_timer = 0
         self.angle = random.uniform(0, 360)
         self.size_mult = size_mult
-        
+
         # Food value scales with enemy type and size (larger/harder enemies = more food)
         if self.type == "lizard":
             # Lizard: base 600, scales strongly with size (health-scaled at spawn)
@@ -1217,13 +2229,13 @@ class DeadEnemy:
         else:
             # Beetle: base ~40, scales with size
             self.food_value = int(ENEMY_FOOD_VALUE * (size_mult ** 1.2))
-        
+
     def draw(self, surface):
         cx, cy = int(self.pos.x - cam_x), int(self.pos.y - cam_y)
         ar = math.radians(self.angle)
         ca, sa = math.cos(ar), math.sin(ar)
         perp_x, perp_y = -sa, ca
-        
+
         if self.type == "beetle":
             pygame.draw.circle(surface, (60, 40, 40), (cx, cy), max(1, int(8 * self.size_mult)))
             pygame.draw.circle(surface, (40, 20, 20), (int(cx+ca*4*self.size_mult), int(cy+sa*4*self.size_mult)), max(1, int(5 * self.size_mult)))
@@ -1268,6 +2280,8 @@ class DeadEnemy:
 # Hunts ants, uses smooth rotation, flicks its tongue on attack.
 # ===========================================================================
 class Lizard:
+    """Late-game boss. Eats ants, beetles and enemy ants but keeps away from the
+    player's anthills. Health, damage and speed scale with the threat level."""
     def __init__(self, diff_mult=1.0):
         edge = random.choice(('top','bottom','left','right'))
         if   edge == 'top':    x,y = random.randint(20,MAP_W-20), -20
@@ -1289,6 +2303,7 @@ class Lizard:
         self.tail_phase     = random.uniform(0, math.pi * 2)
 
     def update(self, ants, game_stats):
+        """Chase the nearest prey within 250 px (or wander), turning gradually, and bite."""
         if not self.alive: return
         if not fast_graphics:
             self.leg_phase  += 0.08
@@ -1296,11 +2311,14 @@ class Lizard:
         self.tongue_timer  = max(0, self.tongue_timer - 1)
         self.attack_timer  = max(0, self.attack_timer-1)
 
+        # Prey: player ants, beetles and enemy ants — the lizard eats whatever is nearest
+        _prey = [p for p in ants if p.alive]
+        _prey += [p for p in beetles if p.alive]
+        _prey += [p for p in enemy_ants if p.alive]
         nearest_ant, nearest_ant_dist = None, 999999
-        for a in ants:
-            if a.alive:
-                d = self.pos.distance_to(a.pos)
-                if d < nearest_ant_dist: nearest_ant_dist, nearest_ant = d, a
+        for a in _prey:
+            d = self.pos.distance_to(a.pos)
+            if d < nearest_ant_dist: nearest_ant_dist, nearest_ant = d, a
 
         if nearest_ant and nearest_ant_dist <= 250:
             # Don't chase ants that are very close to an anthill — avoids camping the nest
@@ -1310,8 +2328,8 @@ class Lizard:
             if not _prey_near_hill:
                 self.target = nearest_ant.pos
             else:
-                # Pick a different target — next nearest ant not near an anthill
-                for a in sorted(ants, key=lambda a: self.pos.distance_to(a.pos)):
+                # Pick a different target — next nearest prey not near an anthill
+                for a in sorted(_prey, key=lambda a: self.pos.distance_to(a.pos)):
                     if not a.alive: continue
                     _a_near_hill = anthills and any(
                         a.pos.distance_to(_ah.pos) < 120 for _ah in anthills
@@ -1386,23 +2404,33 @@ class Lizard:
                 move_dir += _repulse
                 if move_dir.length() > 0:
                     move_dir = move_dir.normalize()
-            
+
         ar = math.radians(self.angle)
         actual_move_dir = pygame.Vector2(math.cos(ar), math.sin(ar))
         self.pos += actual_move_dir * self.speed
-        
+
         self.pos.x = max(10, min(MAP_W-10, self.pos.x))
         self.pos.y = max(10, min(MAP_H-10,       self.pos.y))
 
         if self.attack_timer == 0:
-            for a in ants:
+            for a in _prey:
                 if a.alive and self.pos.distance_to(a.pos) < LIZARD_ATTACK_RANGE:
-                    a.health -= self.damage
+                    if isinstance(a, Beetle):
+                        # eaten by the lizard — not counted as a player kill
+                        a.health -= self.damage
+                        if a.health <= 0:
+                            a.alive = False
+                            play_sound(sfx_enemy_die)
+                    elif isinstance(a, EnemyAnt):
+                        a.take_damage(self.damage)   # no game_stats → no player score
+                    else:
+                        a.health -= self.damage
                     self.attack_timer = LIZARD_ATTACK_COOLDOWN
                     self.tongue_timer = 25
                     break
 
     def take_damage(self, dmg, game_stats):
+        """Lose health; dies at 0. The main loop leaves the corpse."""
         self.health -= dmg
         if self.health <= 0:
             self.alive = False
@@ -1421,10 +2449,7 @@ class Lizard:
         SKIN      = ( 30, 155,  25)   # vivid anole green
         SKIN_DARK = ( 18,  95,  15)   # darker underside/limbs
         BELLY     = (120, 200,  70)   # pale-yellow belly
-        EYE_W     = (255, 255, 255)
-        EYE_IRIS  = ( 80, 185,  50)   # bright green iris
         EYE_PUP   = (  5,   5,   5)
-        EYE_SHINE = (255, 255, 220)
         TONGUE    = (220,  50,  80)
 
         # Fast mode: body + head + static legs + static tail + eyes + tongue stub
@@ -1524,7 +2549,6 @@ class Lizard:
             (-7,  1,  3.0, math.pi),  # rear-right
             (-7, -1, -3.0, 0.0),      # rear-left
         ]
-        lw = math.sin(self.leg_phase)
         for l_along, l_side, l_fwd, l_phase in leg_defs:
             wave = math.sin(self.leg_phase + l_phase) * 4 * size
             # Attach point at body edge
@@ -1594,12 +2618,12 @@ class Lizard:
 
 
 # ===========================================================================
-# ANTLION -- NOT currently active in gameplay (preserved for future use)
-# Digs pits that trap passing ants. Spawns when difficulty >= 3x.
-# To re-enable: lower ANTLION_SPAWN_INTERVAL and restore HUD display.
-# May need optimization before stable and balanced gameplay.
+# ANTLION -- very late game threat (see ANTLIONS_ENABLED and ANTLION_* above)
+# Digs a pit at a random spot; stays there until it is killed. Leaves no corpse.
 # ===========================================================================
 class Antlion:
+    """Pit trap that pulls in and bites passing ants. Its health, damage and pit
+    size grow with the threat level."""
     def __init__(self, diff_mult):
         x = random.randint(100, MAP_W - 100)
         y = random.randint(100, MAP_H - 100)
@@ -1607,15 +2631,16 @@ class Antlion:
         self.max_health = ANTLION_MAX_HEALTH * diff_mult
         self.health = self.max_health
         self.damage = ANTLION_DAMAGE * diff_mult
-        
+
         self.pit_radius = ANTLION_PIT_RADIUS + int(max(0, diff_mult - 3.0) * 5)
         self.alive = True
         self.attack_timer = 0
-        
+
     def update(self, ants, game_stats):
+        """Pull ants inside the pit toward the centre and bite the ones that reach it."""
         if not self.alive: return
         self.attack_timer = max(0, self.attack_timer - 1)
-        
+
         for a in ants:
             if a.alive:
                 dist = self.pos.distance_to(a.pos)
@@ -1624,12 +2649,13 @@ class Antlion:
                         pull_dir = (self.pos - a.pos).normalize()
                         pull_strength = 2.5 * (1.0 - (dist / self.pit_radius)) + 0.5
                         a.pos += pull_dir * pull_strength
-                        
+
                     if dist < 18 and self.attack_timer == 0:
                         a.health -= self.damage
                         self.attack_timer = 30
 
     def take_damage(self, dmg, game_stats):
+        """Lose health; dies at 0."""
         self.health -= dmg
         if self.health <= 0:
             self.alive = False
@@ -1638,17 +2664,17 @@ class Antlion:
     def draw(self, surface):
         if not self.alive: return
         cx, cy = int(self.pos.x - cam_x), int(self.pos.y - cam_y)
-        
+
         for r in range(self.pit_radius, 0, -12):
             color_val = max(90, 210 - int((self.pit_radius - r) * 1.5))
             pygame.draw.circle(surface, (color_val, color_val - 20, color_val - 70), (cx, cy), r, 2)
-            
+
         pygame.draw.circle(surface, (40, 30, 20), (cx, cy), 8)
         pygame.draw.line(surface, (30, 20, 15), (cx-5, cy-4), (cx-12, cy-16), 3)
         pygame.draw.line(surface, (30, 20, 15), (cx+5, cy-4), (cx+12, cy-16), 3)
         pygame.draw.line(surface, (30, 20, 15), (cx-12, cy-16), (cx-2, cy-24), 2)
         pygame.draw.line(surface, (30, 20, 15), (cx+12, cy-16), (cx+2, cy-24), 2)
-        
+
         bw=24; bx2=cx-bw//2; by2=cy-self.pit_radius-12
         pygame.draw.rect(surface,(80,0,0),(bx2,by2,bw,4))
         pygame.draw.rect(surface,(220,50,50),(bx2,by2,int((self.health/self.max_health)*bw),4))
@@ -1674,6 +2700,7 @@ class Caterpillar:
         self.angle = random.uniform(0, 360)
 
     def update(self, food_list):
+        """Inch toward the nearest food and eat it; steer around leaves, flee birds."""
         if not self.alive: return
         self.inch_phase += 0.08
         # Leaf detour — steer around leaf, set by push_away
@@ -1707,6 +2734,7 @@ class Caterpillar:
             if nearest_food_dist < 15:
                 if nearest_food in food_list:
                     food_list.remove(nearest_food)
+                    nearest_food._taken = True
         move_dir = pygame.Vector2(0, 0)
         if self.pos.distance_to(self.target) > 2:
             move_dir = (self.target - self.pos).normalize()
@@ -1718,6 +2746,7 @@ class Caterpillar:
         self.pos.y = max(5, min(MAP_H-5,       self.pos.y))
 
     def take_damage(self, dmg):
+        """Lose health; dies at 0. The main loop leaves the corpse."""
         self.health -= dmg
         if self.health <= 0:
             self.alive = False
@@ -1766,7 +2795,7 @@ class Caterpillar:
 
 # ===========================================================================
 # BEETLE -- primary enemy
-# Hunts ants within BEETLE_ANT_HUNT_RANGE, falls back to eating food.
+# Hunts ants within BEETLE_ANT_HUNT_RANGE, otherwise wanders.
 # Speed and health scale with difficulty. Has stream repulsion when enabled.
 # ===========================================================================
 class Beetle:
@@ -1792,6 +2821,7 @@ class Beetle:
         self.repulsion_dir  = pygame.Vector2(1, 0)
 
     def update(self, ants, game_stats, streams):
+        """Flee birds, chase the nearest ant in range (or wander), and bite."""
         if not self.alive: return
         if not fast_graphics: self.leg_phase += 0.18
         self.attack_timer  = max(0, self.attack_timer-1)
@@ -1809,7 +2839,6 @@ class Beetle:
                         self.attack_timer = BEETLE_ATTACK_COOLDOWN; break
             return
 
-        # Find nearest ant using spatial grid (radius=2 covers up to 240px)
         # Flee from bird
         for _bird in birds:
             if _bird.alive and self.pos.distance_to(_bird.pos) < BIRD_FLEE_RADIUS:
@@ -1820,6 +2849,7 @@ class Beetle:
                     self.pos.y = max(5, min(MAP_H-5, self.pos.y))
                 return
 
+        # Find nearest ant using spatial grid (radius=2 covers up to 160px)
         nearest_ant, nearest_ant_dist = None, 999999
         for a in _ant_grid.nearby(self.pos.x, self.pos.y, radius=2):
             if a.alive:
@@ -1853,6 +2883,7 @@ class Beetle:
                     self.attack_timer = BEETLE_ATTACK_COOLDOWN; break
 
     def take_damage(self, dmg, game_stats):
+        """Lose health; dies at 0 (the first beetle killed gets a fanfare)."""
         self.health -= dmg
         if self.health <= 0:
             self.alive = False
@@ -1889,7 +2920,7 @@ class Beetle:
             pygame.draw.rect(surface,(80,0,0),(bx2,by2,bw,3))
             pygame.draw.rect(surface,(220,50,50),(bx2,by2,int((self.health/self.max_health)*bw),3))
             return
-        
+
         for i in range(3):
             for side in (-1,1):
                 bx = int(cx + ca*(i-1)*5*size_mult - sa*5*size_mult*side)
@@ -1898,17 +2929,17 @@ class Beetle:
                 tx = int(bx + ca*wave - sa*7*size_mult*side)
                 ty = int(by + sa*wave + ca*7*size_mult*side)
                 pygame.draw.line(surface, BEETLE_LEGS_COLOR,(bx,by),(tx,ty), max(1, int(size_mult)))
-                
+
         pygame.draw.circle(surface, BEETLE_COLOR,       (cx, cy), int(8 * size_mult))
         pygame.draw.circle(surface, BEETLE_SHELL_COLOR, (int(cx+ca*2*size_mult), int(cy+sa*2*size_mult)), int(5 * size_mult))
         hx = int(cx+ca*9*size_mult); hy = int(cy+sa*9*size_mult)
         pygame.draw.circle(surface, BEETLE_COLOR, (hx,hy), int(4 * size_mult))
-        
+
         for s in (-1,1):
             pygame.draw.circle(surface,(255,50,0),(int(hx+perp.x*2*size_mult*s), int(hy+perp.y*2*size_mult*s)), max(1, int(size_mult)))
             ax1=int(hx+perp.x*2*size_mult*s); ay1=int(hy+perp.y*2*size_mult*s)
             pygame.draw.line(surface, BEETLE_LEGS_COLOR,(ax1,ay1),(int(ax1+ca*6*size_mult+perp.x*3*size_mult*s), int(ay1+sa*6*size_mult+perp.y*3*size_mult*s)), max(1, int(size_mult)))
-            
+
         bw=int(20 * size_mult); bx2=cx-bw//2; by2=cy-int(16 * size_mult)
         pygame.draw.rect(surface,(80,0,0),(bx2,by2,bw,4))
         pygame.draw.rect(surface,(220,50,50),(bx2,by2,int((self.health/self.max_health)*bw),4))
@@ -1945,19 +2976,373 @@ def _nearest_anthill_pos(pos):
     Falls back to map centre if no anthills exist."""
     if not anthills:
         return pygame.Vector2(MAP_W // 2, MAP_H // 2)
+    if len(anthills) == 1:
+        return anthills[0].pos
     return min((h.pos for h in anthills), key=lambda p: pos.distance_to(p))
+
+
+# --- On-screen event messages (top-left, under the HUD) ---
+EVENT_MSG_FRAMES = 270     # how long each message stays up (frames; 4.5 s at 60 FPS)
+EVENT_MSG_MAX  = 5         # most messages shown at once
+_events        = []        # [shown_text, colour, expire_frame, rendered_surface, base_text, count]
+_alert_arrow_rects = []    # [(rect, anthill)] for clickable off-screen attack arrows
+_tab_hill_idx  = -1        # last anthill the Tab key jumped to
+_territory_frac   = 0.0    # share of the map the colony controls (0..1)
+_territory_poly   = []     # corners (world coords) of the area enclosed by the highways
+_territory_hold   = 0      # consecutive game frames at or above TERRITORY_WIN_FRAC
+_victory_prompt   = False  # "accept victory / keep playing" prompt is open
+_victory_preview  = None   # stats shown on the victory screen (not yet recorded)
+_victory_declined = False  # player chose to keep playing
+game_won          = False
+_victory_at_frames = None  # play time when victory was earned (kept if the player plays on)
+_victory_btns     = None
+_siege_panel_rects = []    # [(rect, rally)] clickable siege progress panels
+_rally_click_spots = []    # [(screen_x, screen_y, radius, rally or "forage")] x badges
+_attack_banner = None      # (rect, anthill) of the clickable under-attack banner
+_vignette = None
+
+_summary        = None     # end-of-game summary (built once when the game ends)
+_lowfps_frames  = 0        # milliseconds of (mostly) low FPS so far in Best Graphics
+_lowfps_showing = False  # True while the low-FPS offer is on screen
+_lowfps_btns    = None     # (switch_rect, dismiss_rect) while the offer is shown
+LOWFPS_THRESHOLD = 30      # FPS below this ...
+LOWFPS_SECONDS   = 20      # ... for this many REAL seconds (with LOWFPS_MIN_ANTS+ ants) triggers the offer
+LOWFPS_MIN_ANTS  = 150
+LOWFPS_MAX_OFFERS = 2      # the offer appears at most this many times per game
+_lowfps_offers    = 0      # offers shown so far this game
+PLAY_AGAIN_RECT  = None    # set with the other toolbar rects
+RECORDS_PATH     = None    # set with the other toolbar rects
+
+class Rally:
+    """One rally order. kind: 'point' (patrol a spot), 'hunt' (follow an enemy),
+    'siege' (attack an enemy anthill until it falls) or 'defend' (guard one of
+    the player's anthills until it is out of danger)."""
+    def __init__(self, kind, point, target=None):
+        self.kind   = kind
+        self.point  = point                 # (x, y) world position of the marker
+        self.target = target
+        self.timer  = RALLY_DURATION if kind == "point" else None   # hunt/siege/defend have no time limit
+        self.safe   = 0                     # defend: frames the anthill has been safe
+        self.hist   = []                    # siege: [(game_frame, hp)] samples
+        self.eta    = ["", 0]               # siege: [status note, next refresh frame]
+
+def _end_rally(r, msg=None, colour=(200, 200, 255)):
+    """Remove a rally and release the ants that were following it."""
+    if r in rallies:
+        rallies.remove(r)
+    for _a in ants:
+        if getattr(_a, "_rally", None) is r:
+            _a._rally = None
+            _a._road_plan = None
+    if msg:
+        _push_event(msg, colour)
+
+def _rally_name(r):
+    """Name of a rally's kind for messages."""
+    return {"siege": "Siege", "defend": "Defence", "hunt": "Hunt"}.get(r.kind, "Rally")
+
+def _swarm_call(e):
+    """Pull free guard-class ants near enemy ant e onto it, so guards gang up on
+    it together instead of arriving one at a time. Ants on a siege, plain rally
+    or hunt keep their orders; defenders and unassigned guards answer."""
+    _fc = pygame._frame_counter
+    if _fc - getattr(e, "_swarm_fr", -9999) < SWARM_CALL_INTERVAL:
+        return
+    e._swarm_fr = _fc
+    ex, ey = e.pos.x, e.pos.y
+    r2 = SWARM_RADIUS * SWARM_RADIUS
+    for _a in ants:
+        if not (_a.alive and _a._is_combat):
+            continue
+        if _a._rally is not None and _a._rally.kind != "defend":
+            continue
+        dx = _a.pos.x - ex; dy = _a.pos.y - ey
+        if dx * dx + dy * dy < r2:
+            _a._swarm_t = e
+            _a._swarm_timer = SWARM_CALL_FRAMES
+
+def _recruit_for(r, radius):
+    """Free guard-type ants within radius of the rally's target (or marker) join it."""
+    p = r.target.pos if r.target is not None else pygame.Vector2(r.point)
+    for _a in ants:
+        if _a._rally is None and _a.alive and _a._is_combat and _a.pos.distance_to(p) < radius:
+            _a._rally = r
+
+def _cancel_orders(include_rallies=True):
+    """Right-click: cancel a placement mode first, otherwise call off the newest
+    rally, hunt, siege or defence. Esc passes include_rallies=False so it only
+    cancels placement modes. Returns True if something was cancelled."""
+    global build_mode, build_mode_rally, build_mode_forage, build_mode_queen, build_mode_aphid_farm
+    if build_mode or build_mode_rally or build_mode_forage or build_mode_queen or build_mode_aphid_farm:
+        build_mode = build_mode_rally = build_mode_forage = build_mode_queen = build_mode_aphid_farm = False
+        return True
+    if include_rallies and rallies:                                  # call off the newest rally
+        r = rallies[-1]
+        _end_rally(r, f"{_rally_name(r)} called off")
+        return True
+    return False
+
+_FORAGE_ROLES_ALL = ("forager","scout","carrier","porter","hauler","harvester","scavenger")
+
+def _recruit_foragers():
+    """While a forage signal is up, free wandering forager-class ants within
+    RALLY_RECRUIT_RADIUS of it are pulled in too (they forget it on arrival)."""
+    if forage_point is None:
+        return
+    _fp = pygame.Vector2(forage_point)
+    for _a in ants:
+        if (_a.alive and _a._forage_target is None and _a.state == "wandering"
+                and _a.role in _FORAGE_ROLES_ALL
+                and 30 < _a.pos.distance_to(_fp) < RALLY_RECRUIT_RADIUS):
+            _a._forage_target = forage_point
+
+def _cancel_forage(msg="Forage called off"):
+    """End the forage signal and release every ant heading to it."""
+    global forage_point, forage_timer
+    forage_point = None
+    forage_timer = 0
+    for _a in ants:
+        if _a._forage_target is not None:
+            _a._forage_target = None
+            _a._road_plan = None
+    if msg:
+        _push_event(msg, (120, 230, 140))
+
+def _load_records():
+    """Best run per difficulty: {"Normal": {"score": n, "time": secs}, ...}.
+    A missing or damaged file (or entry) just counts as no record."""
+    try:
+        with open(RECORDS_PATH) as fh:
+            rec = json.load(fh)
+    except Exception:
+        return {}
+    if not isinstance(rec, dict):
+        return {}
+    return {k: v for k, v in rec.items()
+            if isinstance(v, dict) and all(isinstance(v.get(f), int) for f in ("score", "time"))}
+
+def _save_records(rec):
+    """Write the best runs to RECORDS_PATH."""
+    try:
+        with open(RECORDS_PATH, "w") as fh:
+            json.dump(rec, fh)
+    except Exception:
+        pass   # records are optional — never let saving break the game
+
+def _build_summary(save=True):
+    """Collect end-of-game stats and update the best-run record for this difficulty
+    (save=False: just the stats, nothing recorded yet)."""
+    _diff = ("Beginner" if difficulty_speed == 0.8 else "Hard" if difficulty_speed == 1.8
+             else "Extreme" if difficulty_speed == 2.7 else "Normal")
+    secs = int(game_stats.get('play_frames', 0) / 60)
+    run = {"score": game_stats.get('score', 0), "time": secs}
+    rec = _load_records()
+    best = rec.get(_diff)
+    new_best = dev_mode_active is False and (best is None or run["score"] > best.get("score", 0))
+    if new_best and save:
+        rec[_diff] = run
+        _save_records(rec)
+    return {"diff": _diff, "secs": secs,
+            "peak": game_stats.get('peak_ants', 0),
+            "food": game_stats.get('food_gathered', 0),
+            "enemies": game_stats.get('enemies_killed', 0),
+            "hills_destroyed": game_stats.get('enemy_hills_destroyed', 0),
+            "captured": game_stats.get('anthills_captured', 0),
+            "lost": game_stats.get('ants_killed', 0),
+            "best": (run if new_best else best), "new_best": new_best,
+            "dev": dev_mode_active}
+
+
+def _marker_bar(surf, cx, top, frac, col, w=44, h=5):
+    """Small progress bar centred under a map marker (frac 0..1 = time left)."""
+    x = int(cx - w // 2)
+    pygame.draw.rect(surf, (20, 20, 20), (x - 1, top - 1, w + 2, h + 2))
+    pygame.draw.rect(surf, (60, 60, 60), (x, top, w, h))
+    pygame.draw.rect(surf, col, (x, top, int(w * max(0.0, min(1.0, frac))), h))
+
+def _push_event(text, colour=(255, 230, 150)):
+    """Show a short message under the HUD for EVENT_MSG_FRAMES frames."""
+    _now = getattr(pygame, "_frame_counter", 0)
+    for _e in _events:                     # repeat of a visible message: bump its count
+        if _e[4] == text and _e[2] > _now:
+            _e[5] += 1
+            _e[0] = f"{text} (x{_e[5]})"; _e[2] = _now + EVENT_MSG_FRAMES; _e[3] = None
+            return
+    _events.append([text, colour, _now + EVENT_MSG_FRAMES, None, text, 1])
+    del _events[:-EVENT_MSG_MAX]
+
+
+def _aphid_spot_ok(x, y):
+    """An aphid farm can go at (x, y): over 100 px from every anthill (yours,
+    enemy anthills and defeated mounds) and not overlapping another aphid farm."""
+    if any(math.hypot(x - h.pos.x, y - h.pos.y) <= 100 for h in anthills):
+        return False
+    if any(math.hypot(x - h.pos.x, y - h.pos.y) <= 100 for h in enemy_anthills):
+        return False
+    return all(math.hypot(x - f.pos.x, y - f.pos.y) >= APHID_FARM_MIN_SPACING for f in aphid_farms)
+
+def _anthill_spot_free(x, y):
+    """True if a new anthill centred at (x, y) wouldn't overlap any existing one —
+    player anthills, living enemy anthills or defeated mounds."""
+    lim = ANTHILL_MIN_SPACING * ANTHILL_MIN_SPACING
+    for h in anthills:
+        if (h.pos.x - x) ** 2 + (h.pos.y - y) ** 2 < lim: return False
+    for h in enemy_anthills:
+        if (h.pos.x - x) ** 2 + (h.pos.y - y) ** 2 < lim: return False
+    return True
+
+
+def _queen_targets():
+    """Defeated enemy anthills a queen can be sent to: not alive, not already
+    targeted by a walking queen, and not already converted to a player anthill."""
+    _targeted = {id(q.target_anthill) for q in queen_ants}
+    _converted = {(int(ah.pos.x), int(ah.pos.y)) for ah in anthills}
+    return [eh for eh in enemy_anthills
+            if not eh.alive and id(eh) not in _targeted
+            and (int(eh.pos.x), int(eh.pos.y)) not in _converted]
+
+
+def _food_region(x, y):
+    """Which of the 8 map regions (4 columns x 2 rows) a point falls in."""
+    return (min(3, max(0, int(x / (MAP_W / 4)))), min(1, max(0, int(y / (MAP_H / 2)))))
+
+def _generate_fair_food():
+    """Starting food sources and food items with a fair spread: every eighth of
+    the map gets 1-2 clusters, and its starting food count must fall within
+    FOOD_REGION_MIN_FRAC..FOOD_REGION_MAX_FRAC of the average share."""
+    rw, rh = MAP_W / 4, MAP_H / 2
+    regions = [(c, r) for c in range(4) for r in range(2)]
+    avg = MAX_FOOD_COUNT / 8
+    lo, hi = avg * FOOD_REGION_MIN_FRAC, avg * FOOD_REGION_MAX_FRAC
+    best = None
+    for _attempt in range(60):
+        # One cluster per region, then the extras in distinct random regions
+        picks = list(regions) + random.sample(regions, max(0, min(8, FOOD_CLUSTER_COUNT - 8)))
+        sources = []
+        for (c, r) in picks[:FOOD_CLUSTER_COUNT]:
+            sources.append(pygame.Vector2(random.uniform(c * rw + 60, (c + 1) * rw - 60),
+                                          random.uniform(r * rh + 60, (r + 1) * rh - 60)))
+        items = []
+        for _ in range(MAX_FOOD_COUNT):
+            if random.random() < FOOD_CLUSTER_SHARE: items.append(Food(random.choice(sources)))
+            else: items.append(Food(pygame.Vector2(random.randint(20, MAP_W-20), random.randint(20, MAP_H-20))))
+        counts = {k: 0 for k in regions}
+        for f in items:
+            counts[_food_region(f.pos.x, f.pos.y)] += 1
+        spread = max(counts.values()) - min(counts.values())
+        if best is None or spread < best[0]:
+            best = (spread, sources, items)
+        if min(counts.values()) >= lo and max(counts.values()) <= hi:
+            return sources, items
+    return best[1], best[2]   # extremely unlikely: keep the most even attempt
 
 
 def _advance_anthill_threshold(current_mult):
     """Advance the enemy anthill spawn threshold to the next interval.
-    Below threat 10: every 1.0 level. At/above threat 10: every 0.5 levels."""
+    Below threat 10: every ENEMY_ANTHILL_STEP_LOW levels; at/above threat 10:
+    every ENEMY_ANTHILL_STEP_HIGH levels."""
     global _enemy_anthill_next_threshold
-    _step = 0.5 if current_mult >= 10.0 else 1.0
-    _base = round(_enemy_anthill_next_threshold * 2) / 2  # snap to 0.5 grid
-    _enemy_anthill_next_threshold = _base + _step
+    _step = ENEMY_ANTHILL_STEP_HIGH if current_mult >= 10.0 else ENEMY_ANTHILL_STEP_LOW
+    _enemy_anthill_next_threshold = round(_enemy_anthill_next_threshold + _step, 3)
 
 
-# Pre-built lookup for fast-graphics ant rendering — avoids rebuilding per draw call.
+# ---------------------------------------------------------------------------
+# Ant sprite cache (best graphics). Each entry is one ant drawn with the same
+# shapes Ant.draw used to draw every frame; drawing now just blits a sprite.
+# _ANT_LOOK: role -> (body colour, leg colour, eye colour, size, soldier-type)
+# ---------------------------------------------------------------------------
+_ANT_LOOK = {
+    "hauler": (( 18, 18, 18), (  8,  8,  8), (140,140,140), 2.1, False),
+    "porter": (( 30, 30, 30), ( 16, 16, 16), (130,130,130), 1.8, False),
+    "carrier": (( 48, 48, 48), ( 28, 28, 28), (125,125,125), 1.5, False),
+    "scout": (( 65, 65, 65), ( 42, 42, 42), (120,120,120), 1.2, False),
+    "leaf_cutter": (( 40, 160, 40), ( 20, 110, 20), (200,255,200), 1.4, False),
+    "aphid_farmer": (( 20, 180, 140), ( 10, 120,  90), (180,255,230), 1.7, False),
+    "harvester": ((140, 85, 30), ( 95, 55, 15), (255,210,140), 1.6, False),
+    "scavenger": ((115, 68, 22), ( 78, 44, 12), (240,195,120), 1.3, False),
+    "super_major": ((255,160, 20), (195,105,  8), (255,255,220), 2.7, True),
+    "major_soldier": ((240,100, 10), (180, 60,  5), (255,240,180), 2.2, True),
+    "soldier": ((220, 50, 20), (160, 25,  8), (255,220,140), 1.8, True),
+    "fire_ant": ((195, 30, 15), (140, 12,  6), (255,200,100), 1.4, True),
+    "guard": ((160, 20, 10), (110, 10,  5), (255,180, 80), 1.0, True),
+    "necrophorist": (( 18, 30, 18), (  8, 15,  8), ( 50,255, 80), 1.8, False),
+    "gravekeeper": (( 25, 42, 25), ( 12, 22, 12), ( 60,220, 70), 1.5, False),
+    "undertaker": (( 35, 55, 35), ( 18, 30, 18), ( 70,190, 60), 1.2, False),
+    "poison_ant": ((185, 20,160), (130,  8,110), (255,180,255), 1.0, True),
+}
+_ANT_LOOK_DEFAULT = (( 85, 85, 85), ( 55, 55, 55), (115,115,115), 1.0, False)
+_ANT_PHASE_PERIOD = 4 * math.pi     # legs repeat every 2*pi and the bob every 4*pi/3 -> both every 4*pi
+_ANT_PHASE_STEPS  = 16              # leg poses per cycle (leg tips move < 1 px between poses)
+_ANT_SPRITES      = {}
+_ANT_SPRITE_BYTES = [0]             # rough memory use of the cache
+_ANT_SPRITE_KEY   = (255, 0, 255)   # colour key (never used by any ant colour)
+def _finish_look(look):
+    """Add heading steps and sprite radius to a look tuple."""
+    sm = look[3]
+    n_ang = 72 if sm < 2.0 else 120          # 5 degree steps, 3 degrees for the biggest ants
+    R = int(math.ceil(10.5 * sm)) + 2
+    return look + (n_ang, R)
+_ANT_LOOK = {k: _finish_look(v) for k, v in _ANT_LOOK.items()}
+_ANT_LOOK_DEFAULT = _finish_look(_ANT_LOOK_DEFAULT)
+
+def _build_ant_sprite(look, angle, leg_phase):
+    """Draw one player ant (look = a finished _ANT_LOOK entry) at the given
+    heading and leg pose. Returns a small colour-keyed sprite."""
+    body_col, leg_col, eye_col, size_mult, sol, _n, R = look
+    # 8-bit sprite: an ant only uses three colours, so a 4-colour palette keeps
+    # the cache a quarter of the size of 32-bit sprites
+    surface = pygame.Surface((2 * R + 1, 2 * R + 1), 0, 8)
+    surface.set_palette([_ANT_SPRITE_KEY, body_col, leg_col, eye_col] + [(0, 0, 0)] * 252)
+    surface.fill(_ANT_SPRITE_KEY)
+    cx = cy = R
+    ar = math.radians(angle)
+    ca, sa = math.cos(ar), math.sin(ar)
+    px, py = -sa, ca
+    bob = math.sin(leg_phase*1.5)*0.6
+    for j, along in enumerate((-2,1,4)):
+        for side in (-1,1):
+            wave = math.sin(leg_phase+j*1.1*side)*1.5
+            bx=int(cx+ca*along*size_mult+px*2*size_mult*side); by=int(cy+sa*along*size_mult+py*2*size_mult*side+bob)
+            pygame.draw.line(surface,leg_col,(bx,by),(int(bx+px*3*size_mult*side+ca*wave), int(by+py*3*size_mult*side+sa*wave)), max(1, int(size_mult*0.8)))
+    abx=int(cx-ca*5*size_mult); aby=int(cy-sa*5*size_mult+bob)
+    pygame.draw.circle(surface,body_col,(abx,aby), int((4 if sol else 3) * size_mult))
+    pygame.draw.circle(surface,body_col,(int(cx+bob*px*0.3), int(cy+bob*py*0.3+bob)), int(2 * size_mult))
+    hx=int(cx+ca*5*size_mult); hy=int(cy+sa*5*size_mult+bob)
+    pygame.draw.circle(surface,body_col,(hx,hy), int((4 if sol else 3) * size_mult))
+    for s in (-1,1):
+        pygame.draw.circle(surface,eye_col,(int(hx+px*1.8*size_mult*s+ca*size_mult), int(hy+py*1.8*size_mult*s+sa*size_mult)), max(1, int(1*size_mult)))
+        ax1=int(hx+px*1.5*size_mult*s); ay1=int(hy+py*1.5*size_mult*s+bob)
+        pygame.draw.line(surface,leg_col,(ax1,ay1),(int(ax1+ca*3*size_mult+px*1.5*size_mult*s), int(ay1+sa*3*size_mult+py*1.5*size_mult*s)), max(1, int(size_mult*0.8)))
+        pygame.draw.circle(surface,body_col,(int(ax1+ca*3*size_mult+px*1.5*size_mult*s), int(ay1+sa*3*size_mult+py*1.5*size_mult*s)), max(1, int(size_mult*0.8)))
+    if sol:
+        for s in (-1,1):
+            mx1=int(hx+px*2*size_mult*s+ca*size_mult); my1=int(hy+py*2*size_mult*s+sa*size_mult+bob)
+            pygame.draw.line(surface,body_col,(mx1,my1),(int(mx1+ca*3*size_mult+px*size_mult*s), int(my1+sa*3*size_mult+py*size_mult*s)), max(1, int(1*size_mult)))
+    surface.set_colorkey(_ANT_SPRITE_KEY, pygame.RLEACCEL)
+    if _ANT_SPRITE_BYTES[0] > 96 * 1024 * 1024:     # safety valve on memory
+        _ANT_SPRITES.clear(); _ANT_SPRITE_BYTES[0] = 0
+    _ANT_SPRITE_BYTES[0] += 2 * (2 * R + 1) ** 2
+    return surface
+
+# Ant.check_evolution: role -> (progress counter, amount needed to advance).
+# Roles not listed have no further advancement.
+_EVO_GATE = {
+    "guard":         ("kill_count",     GUARD_ADVANCE_KILLS),
+    "undertaker":    ("food_delivered", UNDERTAKER_ADVANCE_FOOD),
+    "gravekeeper":   ("food_delivered", GRAVEKEEPER_ADVANCE_FOOD),
+    "fire_ant":      ("kill_count",     FIRE_ANT_ADVANCE_KILLS),
+    "soldier":       ("kill_count",     SOLDIER_ADVANCE_KILLS),
+    "major_soldier": ("kill_count",     MAJOR_SOLDIER_ADVANCE_KILLS),
+    "forager":       ("food_delivered", FORAGER_ADVANCE_FOOD),
+    "scout":         ("food_delivered", SCOUT_ADVANCE_FOOD),
+    "scavenger":     ("food_delivered", SCAVENGER_ADVANCE_FOOD),
+    "carrier":       ("food_delivered", CARRIER_ADVANCE_FOOD),
+    "leaf_cutter":   ("food_delivered", LEAF_CUTTER_ADVANCE_FOOD),
+    "aphid_farmer":  ("food_delivered", LEAF_CUTTER_ADVANCE_FOOD),
+    "porter":        ("food_delivered", PORTER_ADVANCE_FOOD),
+}
+
+# Fast graphics: role -> (body colour, size) for the simple dot-style ants
 _ANT_FAST_PROPS = {
     "hauler":       (( 18, 18, 18), 2.1), "porter":       (( 30, 30, 30), 1.8),
     "carrier":      (( 48, 48, 48), 1.5), "scout":        (( 65, 65, 65), 1.2),
@@ -1971,6 +3356,12 @@ _ANT_FAST_PROPS = {
 }
 
 class Ant:
+    """One of the player's ants, in any role.
+
+    role is the job (forager, guard, ...) and changes in check_evolution; state is
+    what it is doing now: wandering, gathering, returning, carrying_body,
+    carrying_enemy, or one of the leaf states lc_fetching / lc_carrying /
+    lc_placing / lc_delivering. A dead ant stays in dead_ants as a corpse."""
     def __init__(self, x, y, role="forager"):
         self.pos          = pygame.Vector2(x, y)
         self.target       = pygame.Vector2(x, y)
@@ -1990,10 +3381,13 @@ class Ant:
         self.leg_phase    = random.uniform(0, math.pi*2)
         self.repulsion_timer = 0
         self.repulsion_dir   = pygame.Vector2(1, 0)
-        
+        self._head           = pygame.Vector2(1, 0)   # smoothed heading (wandering combat ants)
+        self._swarm_t        = None   # enemy ant this guard was called in to swarm
+        self._swarm_timer    = 0
+
         self.last_grid_pos = (int(x // GRID_SIZE), int(y // GRID_SIZE))
         self.stuck_timer   = 0
-        
+
         self.kill_count    = 0.0
         self.food_delivered= 0
         self.branch_val    = random.random()
@@ -2001,9 +3395,15 @@ class Ant:
         self._carried_leaf  = None   # Leaf object this ant is carrying (leaf_cutter only)
         self._lc_target_leaf = None  # Leaf this ant is assigned to fetch
         self._detour        = None   # temporary waypoint set by leaf push_away
-        self._follows_rally = False  # set once per rally; 50% chance for guard-class ants
+        self._rally         = None   # Rally this ant is following (guard-type ants only)
+        self._siege_angle   = random.uniform(0, math.tau)  # spot around a sieged anthill
+        self._road_plan     = None   # route via the highways: [waypoints, stage, destination]
+        self._road_plan_t   = random.randint(0, ROAD_REPLAN_FRAMES)
+        self._rn_cache      = None   # last highway proximity result (refreshed every other frame)
+        self._home_pick     = None   # anthill a food carrier is heading to (may be via a highway)
+        self._home_t        = 0
+        self._rn_parity     = random.randint(0, 1)
         self._forage_target  = None   # set once per forage call; forager heads here then forgets
-        self._body_pickup_pos = None  # world pos where undertaker picked up a body
         self._carry_angle     = None  # outward angle (radians) set at body pickup
         self._carry_drop      = None  # drop target (Vector2) fixed at pickup; never recomputed
         # Cached role-category flags — updated in check_evolution to avoid
@@ -2035,25 +3435,30 @@ class Ant:
         else:                       return BEETLE_ATTACK_RANGE + 4
 
     def check_evolution(self, game_stats):
-        """Check if this ant meets the criteria to advance to the next role.
-        Deducts food cost and updates self.role if advancement_toggles allow it."""
-        """Check evolution conditions and upgrade this ant if met.
-        branch_val (set at birth) determines which path is chosen when
-        multiple evolution options are toggled on simultaneously."""
-        global seen_roles, advancement_toggles
+        """Advance this ant to its next role if it has enough kills or deliveries,
+        the role is switched on in advancement_toggles and the colony can pay for
+        it. When several branches are on, branch_val (rolled at birth) picks one."""
+        # Quick exit: each role has one progress counter and threshold (the same
+        # tests as the chain below); most calls end here without walking the chain.
+        _gate = _EVO_GATE.get(self.role)
+        if _gate is None or getattr(self, _gate[0]) < _gate[1]:
+            return
         initial_role = self.role
-        
+
         if self.role == "guard" and self.kill_count >= GUARD_ADVANCE_KILLS:
             want_fire  = advancement_toggles.get("fire_ant",   False)
             want_under = advancement_toggles.get("undertaker", False)
             want_poison = advancement_toggles.get("poison_ant", False)
             chosen = None
+            # Guard branch shares (undertaker share raised ~10% from 40/43/85%):
+            #   all three: fire 46.7% / undertaker 44% / poison 9.3%
+            #   fire+undertaker: 52.7% / 47.3%    undertaker+poison: 93.5% / 6.5%
             if want_fire and want_under and want_poison:
                 r = self.branch_val
-                chosen = "fire_ant" if r < 0.50 else ("undertaker" if r < 0.90 else "poison_ant")
-            elif want_fire and want_under:   chosen = "fire_ant" if self.branch_val < 0.57 else "undertaker"
+                chosen = "fire_ant" if r < 0.4667 else ("undertaker" if r < 0.9067 else "poison_ant")
+            elif want_fire and want_under:   chosen = "fire_ant" if self.branch_val < 0.527 else "undertaker"
             elif want_fire and want_poison: chosen = "fire_ant" if self.branch_val < 0.86 else "poison_ant"
-            elif want_under and want_poison:chosen = "undertaker" if self.branch_val < 0.85 else "poison_ant"
+            elif want_under and want_poison:chosen = "undertaker" if self.branch_val < 0.935 else "poison_ant"
             elif want_fire:   chosen = "fire_ant"
             elif want_under:  chosen = "undertaker"
             elif want_poison:chosen = "poison_ant"
@@ -2082,13 +3487,13 @@ class Ant:
                 game_stats['food'] -= ADVANCE_COST_NECROPHORIST; self.role = "necrophorist"
                 self.food_delivered = 0; self.max_health = NECROPHORIST_MAX_HEALTH; self.health = self.max_health
                 self.speed = NECROPHORIST_SPEED; seen_roles.add("necrophorist")
-                
+
         elif self.role == "fire_ant" and self.kill_count >= FIRE_ANT_ADVANCE_KILLS:
             if advancement_toggles.get("soldier", False) and game_stats['food'] >= ADVANCE_COST_SOLDIER:
                 game_stats['food'] -= ADVANCE_COST_SOLDIER; self.role = "soldier"
                 self.kill_count = 0.0; self.max_health = SOLDIER_MAX_HEALTH; self.health = self.max_health
                 seen_roles.add("soldier")
-                
+
         elif self.role == "soldier" and self.kill_count >= SOLDIER_ADVANCE_KILLS:
             if advancement_toggles.get("major_soldier", False) and game_stats['food'] >= ADVANCE_COST_MAJOR_SOLDIER:
                 game_stats['food'] -= ADVANCE_COST_MAJOR_SOLDIER; self.role = "major_soldier"
@@ -2100,20 +3505,23 @@ class Ant:
                 game_stats['food'] -= ADVANCE_COST_SUPER_MAJOR; self.role = "super_major"
                 self.kill_count = 0.0; self.max_health = SUPER_MAJOR_MAX_HEALTH; self.health = self.max_health
                 seen_roles.add("super_major")
-        
+
         elif self.role == "forager" and self.food_delivered >= FORAGER_ADVANCE_FOOD:
             if advancement_toggles.get("scout", False) and game_stats['food'] >= ADVANCE_COST_SCOUT:
                 game_stats['food'] -= ADVANCE_COST_SCOUT; self.role = "scout"
                 self.food_delivered = 0; self.max_health = SCOUT_MAX_HEALTH; self.health = self.max_health
                 self.speed = SCOUT_SPEED; self.carry_amount = SCOUT_CARRY; seen_roles.add("scout")
-                
+
         elif self.role == "scout" and self.food_delivered >= SCOUT_ADVANCE_FOOD:
-            want_major = advancement_toggles.get("carrier", False)
+            want_carrier = advancement_toggles.get("carrier", False)
             want_scav  = advancement_toggles.get("scavenger", False)
             want_lc    = advancement_toggles.get("leaf_cutter", False)
             # Weighted branch selection: carrier 60%, scavenger 20%, leaf_cutter 20%
             chosen = None
-            opts = ([("carrier",    0.60)] if want_major else []) +                    ([("scavenger",  0.20)] if want_scav  else []) +                    ([("leaf_cutter",0.20)] if want_lc    else [])
+            opts = []
+            if want_carrier: opts.append(("carrier",     0.60))
+            if want_scav:    opts.append(("scavenger",   0.20))
+            if want_lc:      opts.append(("leaf_cutter", 0.20))
             if opts:
                 cumulative, chosen = 0, opts[0][0]
                 for name, weight in opts:
@@ -2134,14 +3542,13 @@ class Ant:
                 self.food_delivered = 0; self.max_health = LEAF_CUTTER_MAX_HEALTH; self.health = self.max_health
                 self.speed = LEAF_CUTTER_SPEED; self.carry_amount = 0
                 self._carried_leaf = None; seen_roles.add("leaf_cutter")
-                return  # skip carrier check below
 
         elif self.role == "scavenger" and self.food_delivered >= SCAVENGER_ADVANCE_FOOD:
             if advancement_toggles.get("harvester", False) and game_stats['food'] >= ADVANCE_COST_HARVESTER:
                 game_stats['food'] -= ADVANCE_COST_HARVESTER; self.role = "harvester"
                 self.food_delivered = 0; self.max_health = HARVESTER_MAX_HEALTH; self.health = self.max_health
                 self.speed = HARVESTER_SPEED; seen_roles.add("harvester")
-                
+
         elif self.role == "carrier" and self.food_delivered >= CARRIER_ADVANCE_FOOD:
             if advancement_toggles.get("porter", False) and game_stats['food'] >= ADVANCE_COST_PORTER:
                 game_stats['food'] -= ADVANCE_COST_PORTER; self.role = "porter"
@@ -2159,7 +3566,7 @@ class Ant:
                 seen_roles.add("aphid_farmer")
 
         elif self.role == "aphid_farmer" and self.food_delivered >= LEAF_CUTTER_ADVANCE_FOOD:
-            pass  # aphid_farmer is currently terminal — further upgrades coming soon
+            pass  # aphid_farmer is the end of its branch
 
         elif self.role == "porter" and self.food_delivered >= PORTER_ADVANCE_FOOD:
             if advancement_toggles.get("hauler", False) and game_stats['food'] >= ADVANCE_COST_HAULER:
@@ -2189,27 +3596,33 @@ class Ant:
         11. Move and clamp to play area
         """
         if not self.alive: return
-        
-        if pygame._frame_counter % 2 == self._evo_offset:
+        # _tick = real frames this update stands for. In fast graphics most ants
+        # update every other frame (speed_mult 2), so timers, chances and
+        # movement are scaled by it to keep gameplay identical to best graphics.
+        _tick = 2 if speed_mult >= 2.0 else 1
+
+        if _tick == 2 or pygame._frame_counter % 2 == self._evo_offset:
             self.check_evolution(game_stats)
 
         if self.repulsion_timer > 0:
-            self.repulsion_timer -= 1
-            self.pos += self.repulsion_dir * self.speed * 1.3
+            self.repulsion_timer -= _tick
+            self.pos += self.repulsion_dir * self.speed * 1.3 * speed_mult
             self.pos.x = max(5, min(MAP_W-5, self.pos.x))
             self.pos.y = max(5, min(MAP_H-5, self.pos.y))
             self.angle = math.degrees(math.atan2(self.repulsion_dir.y, self.repulsion_dir.x))
             self.leg_phase += 0.22
             return
 
-        if (not fast_graphics or pygame._frame_counter % 2 == 0) and random.random() < DEATH_CHANCE: self.health -= STOCHASTIC_DAMAGE
+        if random.random() < DEATH_CHANCE * _tick: self.health -= STOCHASTIC_DAMAGE
+        # Toxic check runs on ~1/3 of updates in fast graphics; damage is scaled to match
+        _tox_mult = 3 * _tick if fast_graphics else 1
         if not self._is_retrieval and dead_ants and (not fast_graphics or pygame._frame_counter % 3 == int(self.pos.x) % 3):
             _AVOID_RADIUS_SQ = _TOXIC_AVOID_RADIUS_SQ  # precomputed module constant
             for da in _dead_ant_grid.nearby(self.pos.x, self.pos.y):
                 _da_vec = self.pos - da.pos
                 _da_dist_sq = _da_vec.length_squared()
                 if _da_dist_sq < 1225:  # TOXIC_RADIUS^2 — take damage
-                    self.health -= TOXIC_DAMAGE
+                    self.health -= TOXIC_DAMAGE * _tox_mult
                 elif _da_dist_sq < _AVOID_RADIUS_SQ and self.state == "wandering":
                     # Steer away from dead ant pile during wandering
                     if _da_dist_sq > 0:
@@ -2222,8 +3635,8 @@ class Ant:
         if self.health <= 0:
             self._die(dead_ants, game_stats); return
 
-        self.attack_timer = max(0, self.attack_timer-1)
-        
+        self.attack_timer = max(0, self.attack_timer - _tick)
+
         if self._is_regen and self.attack_timer == 0:
             if self.role == "fire_ant":
                 regen = FIRE_ANT_REGEN_RATE
@@ -2231,7 +3644,7 @@ class Ant:
                 regen = SUPER_MAJOR_REGEN_RATE
             else:
                 regen = HEALTH_REGEN_RATE
-            self.health = min(self.max_health, self.health + regen)
+            self.health = min(self.max_health, self.health + regen * _tick)
 
         if self._is_combat and self.attack_timer == 0:
             dmg = self.atk_dmg
@@ -2266,17 +3679,25 @@ class Ant:
                         _e.take_damage(dmg, game_stats)
                         if not _e.alive:
                             self.kill_count += math.sqrt(_e.max_health / BEETLE_MAX_HEALTH)
-                    self.attack_timer = BEETLE_ATTACK_COOLDOWN
+                    self.attack_timer = (POISON_ANT_ATTACK_COOLDOWN if self.role == "poison_ant" else BEETLE_ATTACK_COOLDOWN)
                     break
 
         # Attack enemy ants and enemy anthill if in range (combat roles only)
+        _my_rally = self._rally
+        _sieging = (_my_rally is not None and _my_rally.kind == "siege"
+                    and _my_rally.target.alive and self._is_combat)
+        if _sieging and self.attack_timer == 0:
+            # Sieging ants hit the anthill first, with extra reach
+            if self.pos.distance_to(_my_rally.target.pos) < self.atk_range + 20 + SIEGE_REACH_BONUS:
+                _my_rally.target.take_damage(self.atk_dmg)
+                self.attack_timer = (POISON_ANT_ATTACK_COOLDOWN if self.role == "poison_ant" else BEETLE_ATTACK_COOLDOWN)
         if self._is_combat and self.attack_timer == 0:
             for _e in _enemy_grid.nearby(self.pos.x, self.pos.y):
                 if not _e.alive: continue
                 if isinstance(_e, EnemyAnt):
                     if self.pos.distance_to(_e.pos) < self.atk_range + BEETLE_ATTACK_RANGE:
-                        _e.take_damage(self.atk_dmg)
-                        self.attack_timer = BEETLE_ATTACK_COOLDOWN
+                        _e.take_damage(self.atk_dmg, game_stats)
+                        self.attack_timer = (POISON_ANT_ATTACK_COOLDOWN if self.role == "poison_ant" else BEETLE_ATTACK_COOLDOWN)
                         if not _e.alive:
                             self.kill_count += 1
                         break
@@ -2284,11 +3705,11 @@ class Ant:
                 for _eh in enemy_anthills:
                     if _eh.alive and self.pos.distance_to(_eh.pos) < self.atk_range + 20:
                         _eh.take_damage(self.atk_dmg)
-                        self.attack_timer = BEETLE_ATTACK_COOLDOWN
+                        self.attack_timer = (POISON_ANT_ATTACK_COOLDOWN if self.role == "poison_ant" else BEETLE_ATTACK_COOLDOWN)
                         break
 
         gx, gy = int(self.pos.x//GRID_SIZE), int(self.pos.y//GRID_SIZE)
-        if not fast_graphics and 0<=gx<COLS and 0<=gy<ROWS and pygame._frame_counter % 2 == 0:
+        if 0<=gx<COLS and 0<=gy<ROWS and (_tick == 2 or pygame._frame_counter % 2 == 0):
             mult = 10.0 if self.state == "returning" else 0.5
             pheromone_grid[gx][gy] = min(pheromone_grid[gx][gy] + deposit_strength*mult, MAX_PHEROMONE)
             active_pheromone_cells.add((gx, gy))
@@ -2311,12 +3732,19 @@ class Ant:
             if self.state != "carrying_body":
                 return  # only skip state machine for non-carrying states
 
+        # Ants bringing food home ignore all enemy avoidance once close to an anthill,
+        # so deliveries aren't turned back at the door.
+        _home_run = False
+        if self.state in ("returning", "carrying_enemy") and anthills:
+            _hr = _nearest_anthill_pos(self.pos)
+            _home_run = (self.pos.x - _hr.x) ** 2 + (self.pos.y - _hr.y) ** 2 < RETURN_NO_FLEE_DIST ** 2
+
         # Bird flee — ALL ants (combat and noncombat) run from the bird
-        for _bird in birds:
+        for _bird in (() if _home_run else birds):
             if _bird.alive and self.pos.distance_to(_bird.pos) < BIRD_FLEE_RADIUS:
                 fd = (self.pos - _bird.pos)
                 if fd.length() > 0:
-                    self.pos += fd.normalize() * self.speed * 2.0
+                    self.pos += fd.normalize() * self.speed * 2.0 * speed_mult
                     self.pos.x = max(5, min(MAP_W-5, self.pos.x))
                     self.pos.y = max(5, min(MAP_H-5, self.pos.y))
                 if self.state != "carrying_body":
@@ -2326,7 +3754,7 @@ class Ant:
         # Ants committed to delivering push through enemy ants (so food always gets home)
         # but still flee from deadly threats like beetles and lizards.
         _delivering = self.state in ("returning", "carrying_enemy", "carrying_body")
-        if self._is_noncombat:
+        if self._is_noncombat and not _home_run:
             fled = False
             for _e in _enemy_grid.nearby(self.pos.x, self.pos.y):
                 if not _e.alive: continue
@@ -2342,7 +3770,7 @@ class Ant:
                     if fd.length() > 0:
                         # Leaf-cutters flee at full carrier speed despite their normal slowdown
                         _flee_spd = CARRIER_SPEED * 1.5 if self.role in ("leaf_cutter","aphid_farmer") else self.speed * 1.5
-                        self.pos += fd.normalize() * _flee_spd
+                        self.pos += fd.normalize() * _flee_spd * speed_mult
                         self.pos.x = max(5, min(MAP_W-5, self.pos.x))
                         self.pos.y = max(5, min(MAP_H-5, self.pos.y))
                     fled = True
@@ -2355,17 +3783,48 @@ class Ant:
             _best_e, _best_d = None, 999999
             for _e in _enemy_grid.nearby(self.pos.x, self.pos.y, radius=2):
                 if not _e.alive: continue
-                _thresh = 300 if isinstance(_e, Lizard) else 150
+                if _sieging:
+                    _thresh = SIEGE_SELF_DEFENSE_R  # stay on the anthill; fight only what's adjacent
+                else:
+                    _thresh = 300 if isinstance(_e, Lizard) else 150
                 d = self.pos.distance_to(_e.pos)
                 if d < _best_d and d < _thresh:
                     _best_d, _best_e = d, _e
             target_enemy = _best_e
+            # Swarm: a guard called in by another guard goes after that enemy ant
+            if self._swarm_t is not None:
+                self._swarm_timer -= _tick
+                _st = self._swarm_t
+                if (not _st.alive or self._swarm_timer <= 0 or _sieging
+                        or self.pos.distance_to(_st.pos) > SWARM_FOLLOW_MAX):
+                    self._swarm_t = None
+                elif target_enemy is None:
+                    target_enemy = _st
+            # Whoever engages an enemy ant calls nearby free guards to swarm it
+            if target_enemy is not None and not _sieging and isinstance(target_enemy, EnemyAnt):
+                _swarm_call(target_enemy)
+            # Home defense — if a nearby home anthill is under attack, go after its attacker
+            # (with several anthills, each ant defends the nearest one under attack)
+            if target_enemy is None and not _sieging:
+                _def_d = DEFEND_RADIUS
+                for _hh in anthills:
+                    if _hh.under_attack_timer > 0 and _hh.threat is not None and _hh.threat.alive:
+                        _hd = self.pos.distance_to(_hh.pos)
+                        if _hd < _def_d:
+                            _def_d, target_enemy = _hd, _hh.threat
 
             if target_enemy:
                 self.target = target_enemy.pos
-                if self.pos.distance_to(self.target) > 2:
-                    move_dir = (self.target - self.pos).normalize()
-                self.pos += move_dir * self.speed
+                _cd = self.pos.distance_to(self.target)
+                # Close to just inside attack range, never past the enemy: the step is
+                # clamped so ants don't overshoot and jitter back and forth (most visible
+                # in fast graphics, where ants move in 2x steps every other frame).
+                _stop = max(2.0, self.atk_range * 0.6)
+                if _cd > _stop:
+                    move_dir = (self.target - self.pos) / _cd
+                    self.pos += move_dir * min(self.speed * speed_mult, _cd - _stop)
+                elif _cd > 0:
+                    move_dir = (self.target - self.pos) / _cd  # in range: just face the enemy
                 if move_dir.length() > 0:
                     self.angle = math.degrees(math.atan2(move_dir.y, move_dir.x))
                     self.leg_phase += 0.22
@@ -2378,7 +3837,6 @@ class Ant:
                 for da in dead_ants:
                     if not da.being_carried and self.pos.distance_to(da.pos) < 50:
                         da.being_carried = True; self.dead_body = da
-                        self._body_pickup_pos = pygame.Vector2(self.pos)
                         # Compute outward angle at pickup — away from nearest anthill.
                         # Try several angles and pick the first that doesn't point into a leaf.
                         _p_ah = _nearest_anthill_pos(self.pos)
@@ -2425,13 +3883,13 @@ class Ant:
                         self.pos.x = max(5, min(MAP_W-5, self.pos.x))
                         self.pos.y = max(5, min(MAP_H-5, self.pos.y))
                         self.state = "carrying_body"; break
-            
+
             if self.state == "wandering" and self.role in ("scavenger", "harvester"):
                 for de in dead_enemies:
                     if not de.being_carried and self.pos.distance_to(de.pos) < 50:
                         de.being_carried = True; self.dead_body = de
                         self.state = "carrying_enemy"; break
-            
+
             if self.state == "wandering":
                 if self.role in ("undertaker", "gravekeeper", "necrophorist"):
                     nd, n_da = 999999, None
@@ -2453,7 +3911,8 @@ class Ant:
                     if n_de:
                         self.target = n_de.pos
                 elif self.role in ("forager", "scout", "carrier", "porter", "hauler"):
-                    for f in food_list:
+                    for f in _food_grid.nearby(self.pos.x, self.pos.y):
+                        if f._taken: continue
                         if self.pos.distance_to(f.pos) < 80:
                             # Skip food items that are inside a settled leaf
                             _f_in_leaf = any(
@@ -2462,8 +3921,8 @@ class Ant:
                             )
                             if not _f_in_leaf:
                                 self.target = f.pos; self.state = "gathering"; break
-                            
-            # Forage call: half of foragers head to forage_point then forget it.
+
+            # Forage call: ants sent to forage_point head there, then forget it.
             # Also cleared if ant is no longer wandering (found food, carrying, etc.)
             _FORAGE_ROLES = ("forager","scout","carrier","porter","hauler","harvester","scavenger")
             if self._forage_target is not None and self.role in _FORAGE_ROLES:
@@ -2483,8 +3942,31 @@ class Ant:
             # Within RALLY_WANDER_RADIUS they pick random local targets (loose patrol).
             _RALLY_ROLES = ("guard","fire_ant","soldier","major_soldier","super_major","poison_ant")
             _rally_active_for_ant = False
-            if rally_point is not None and self.role in _RALLY_ROLES and self._follows_rally:
-                _rp = pygame.Vector2(rally_point)
+            _my_rally = self._rally
+            if (_my_rally is not None and _my_rally.kind == "defend" and self._is_combat
+                    and not _sieging):
+                # Home defence — patrol a ring around the anthill; each ant drifts
+                # around its own arc so the ring stays covered
+                _hp = _my_rally.target.pos
+                if self.wander_timer <= 0 or self.pos.distance_to(self.target) < 8:
+                    self._siege_angle += random.uniform(-0.6, 0.6)
+                    self.wander_timer = random.randint(60, 140)
+                _rr = DEFEND_RING_RADIUS + random.uniform(-10, 10)
+                self.target = pygame.Vector2(
+                    max(15, min(MAP_W-15, _hp.x + math.cos(self._siege_angle) * _rr)),
+                    max(15, min(MAP_H-15, _hp.y + math.sin(self._siege_angle) * _rr * 0.8)))
+                _rally_active_for_ant = True
+            elif _sieging:
+                # Siege — close in on the anthill itself, each ant at its own spot around it
+                _hp = _my_rally.target.pos
+                _spot = pygame.Vector2(
+                    max(15, min(MAP_W-15, _hp.x + math.cos(self._siege_angle) * 18)),
+                    max(15, min(MAP_H-15, _hp.y + math.sin(self._siege_angle) * 18)))
+                self.target = _spot
+                self.wander_timer = max(self.wander_timer, 30)
+                _rally_active_for_ant = True
+            elif _my_rally is not None and self.role in _RALLY_ROLES:
+                _rp = pygame.Vector2(_my_rally.point)
                 _rd = self.pos.distance_to(_rp)
                 _RALLY_WANDER_RADIUS = 120
                 if _rd > _RALLY_WANDER_RADIUS:
@@ -2503,10 +3985,18 @@ class Ant:
                             max(15, min(MAP_H-15, _rp.y + math.sin(_angle)*_dist)))
                         self.wander_timer = random.randint(90, 180)
             _has_forage = self._forage_target is not None
+            _tending = (min(aphid_farms, key=lambda af: self.pos.distance_to(af.pos))
+                        if self.role == "aphid_farmer" and aphid_farms else None)
             # Skip generic wander target if rally or forage is directing this ant
             if not _has_forage and not _rally_active_for_ant and (self.pos.distance_to(self.target) < 10 or self.wander_timer <= 0):
-                tx = self.pos.x + random.randint(-120,120)
-                ty = self.pos.y + random.randint(-120,120)
+                if _tending is not None:   # aphid farmers patrol around their farm
+                    _ang = random.uniform(0, math.tau)
+                    _r   = random.uniform(10, APHID_FARM_WANDER_RADIUS)
+                    tx = _tending.pos.x + math.cos(_ang) * _r
+                    ty = _tending.pos.y + math.sin(_ang) * _r
+                else:
+                    tx = self.pos.x + random.randint(-120,120)
+                    ty = self.pos.y + random.randint(-120,120)
                 tx = max(15, min(MAP_W-15, tx))
                 ty = max(15, min(MAP_H-15, ty))
                 # Avoid picking a wander target inside a settled leaf
@@ -2514,30 +4004,41 @@ class Ant:
                            for _lx, _ly in _settled_leaves):
                     self.target = pygame.Vector2(tx, ty)
                 self.wander_timer = random.randint(40, 100)
-            self.wander_timer -= 1
-            
+            self.wander_timer -= _tick
+
             if self.pos.distance_to(self.target) > 1:
                 move_dir = (self.target - self.pos).normalize()
                 home_pos = _nearest_anthill_pos(self.pos)
                 near_home = self.pos.distance_to(home_pos) < 80
-                
-                if not fast_graphics and not near_home and 0<=gx<COLS and 0<=gy<ROWS and pheromone_grid[gx][gy] > 0.1 and len(active_pheromone_cells) < 8000:
+
+                if _tending is None and not near_home and 0<=gx<COLS and 0<=gy<ROWS and pheromone_grid[gx][gy] > 0.1 and len(active_pheromone_cells) < 8000:
+                    # Three scent samples 18 px ahead, 35 degrees left and right
+                    # (plain float maths: same values as the earlier Vector2 version)
                     ar = math.radians(self.angle)
-                    s_dist = 18
-                    s_ang = math.radians(35)
-                    
-                    f_pos = self.pos + pygame.Vector2(math.cos(ar), math.sin(ar)) * s_dist
-                    l_pos = self.pos + pygame.Vector2(math.cos(ar-s_ang), math.sin(ar-s_ang)) * s_dist
-                    r_pos = self.pos + pygame.Vector2(math.cos(ar+s_ang), math.sin(ar+s_ang)) * s_dist
-                    
-                    ph_f, ph_l, ph_r = _get_ph(f_pos), _get_ph(l_pos), _get_ph(r_pos)
+                    _px, _py = self.pos.x, self.pos.y
+                    _fx = _px + math.cos(ar) * 18;           _fy = _py + math.sin(ar) * 18
+                    _lx_ = _px + math.cos(ar - _SENSE_ANG) * 18; _ly_ = _py + math.sin(ar - _SENSE_ANG) * 18
+                    _rx_ = _px + math.cos(ar + _SENSE_ANG) * 18; _ry_ = _py + math.sin(ar + _SENSE_ANG) * 18
+                    _g = int(_fx // GRID_SIZE), int(_fy // GRID_SIZE)
+                    ph_f = pheromone_grid[_g[0]][_g[1]] if 0 <= _g[0] < COLS and 0 <= _g[1] < ROWS else 0.0
+                    _g = int(_lx_ // GRID_SIZE), int(_ly_ // GRID_SIZE)
+                    ph_l = pheromone_grid[_g[0]][_g[1]] if 0 <= _g[0] < COLS and 0 <= _g[1] < ROWS else 0.0
+                    _g = int(_rx_ // GRID_SIZE), int(_ry_ // GRID_SIZE)
+                    ph_r = pheromone_grid[_g[0]][_g[1]] if 0 <= _g[0] < COLS and 0 <= _g[1] < ROWS else 0.0
+                    if PHEROMONE_FOLLOW_OUTWARD:
+                        # Trails are laid by ants carrying food home, so the food end is
+                        # the end away from the nest: ignore samples that lead homeward.
+                        _awx, _awy = _px - home_pos.x, _py - home_pos.y
+                        if (_fx - _px) * _awx + (_fy - _py) * _awy < 0: ph_f = 0.0
+                        if (_lx_ - _px) * _awx + (_ly_ - _py) * _awy < 0: ph_l = 0.0
+                        if (_rx_ - _px) * _awx + (_ry_ - _py) * _awy < 0: ph_r = 0.0
                     mx_ph = max(ph_f, ph_l, ph_r)
-                    
+
                     if mx_ph > 0.01:
-                        best_pos = f_pos
-                        if mx_ph == ph_l and ph_l > ph_f: best_pos = l_pos
-                        if mx_ph == ph_r and ph_r > ph_l and ph_r > ph_f: best_pos = r_pos
-                        
+                        best_pos = pygame.Vector2(_fx, _fy)
+                        if mx_ph == ph_l and ph_l > ph_f: best_pos = pygame.Vector2(_lx_, _ly_)
+                        if mx_ph == ph_r and ph_r > ph_l and ph_r > ph_f: best_pos = pygame.Vector2(_rx_, _ry_)
+
                         # Don't follow pheromones toward a settled leaf
                         # (uses the _settled_leaves cache built once per frame)
                         _near_leaf = any(
@@ -2547,7 +4048,9 @@ class Ant:
                         if not _near_leaf:
                             tv  = (best_pos - self.pos).normalize()
                             inf = pheromone_influence * 0.8
-                            move_dir = (move_dir*(1-inf) + tv*inf).normalize()
+                            _blend = move_dir*(1-inf) + tv*inf
+                            if _blend.length_squared() > 1e-9:  # opposite vectors can cancel out
+                                move_dir = _blend.normalize()
 
         elif self.state == "carrying_body":
             # Undertaker carries dead ants to a fixed drop point computed at pickup.
@@ -2555,7 +4058,6 @@ class Ant:
             # (Body position synced to ant after all movement at bottom of update)
             # Fallback: if drop point is missing, compute it now (should not happen)
             if self._carry_drop is None:
-                # print(f"[DIAG] carrying_body: _carry_drop is None! role={self.role} pos={self.pos}")
                 _p_ah = _nearest_anthill_pos(self.pos)
                 _ang  = self._carry_angle if self._carry_angle is not None else random.uniform(0, math.tau)
                 _dist = max(self.pos.distance_to(_p_ah), UNDERTAKER_DROP_RADIUS)
@@ -2581,12 +4083,21 @@ class Ant:
                     dead_ants.remove(self.dead_body)
                     self.kill_count += 1; self.food_delivered += 1; game_stats['score'] += 10
                     play_sound(sfx_drop_ant)
-                self.dead_body = None; self._body_pickup_pos = None
+                self.dead_body = None
                 self._carry_angle = None; self._carry_drop = None
                 self.state = "wandering"
 
         elif self.state in ("returning", "carrying_enemy"):
-            home = _nearest_anthill_pos(self.pos)
+            # With highways, a carrier may head for a farther anthill if riding a
+            # road there is quicker (re-checked every ROAD_REPLAN_FRAMES).
+            if _roads and len(anthills) > 1:
+                self._home_t -= _tick
+                if self._home_pick is None or self._home_pick not in anthills or self._home_t <= 0:
+                    self._home_t = ROAD_REPLAN_FRAMES
+                    self._home_pick = _choose_home(self.pos.x, self.pos.y, self._home_pick)
+                home = self._home_pick.pos
+            else:
+                home = _nearest_anthill_pos(self.pos)
             self.target = home  # keep target updated for detour system
             _home_dist = self.pos.distance_to(home)
             if _home_dist > 2:
@@ -2596,22 +4107,30 @@ class Ant:
                 if self.state == "carrying_enemy" and self.dead_body in dead_enemies:
                     dead_enemies.remove(self.dead_body)
                     game_stats['food'] += self.dead_body.food_value
+                    game_stats['food_gathered'] = game_stats.get('food_gathered', 0) + self.dead_body.food_value
                     game_stats['score'] += self.dead_body.food_value * 5
                     self.kill_count += 1; self.food_delivered += 1
                     play_sound(sfx_dead_enemy)
                 elif self.state == "returning":
                     game_stats['food'] += self.carry_amount; game_stats['score'] += self.carry_amount * 5
+                    game_stats['food_gathered'] = game_stats.get('food_gathered', 0) + self.carry_amount
                     self.food_delivered += 1
                     play_sound(sfx_food)
                 self.dead_body = None; self.state = "wandering"
+                self._home_pick = None
 
         elif self.state == "gathering":
             if self.pos.distance_to(self.target) > 2:
                 move_dir = (self.target - self.pos).normalize()
             food_found = False
-            for f in food_list[:]:
-                if self.pos.distance_to(f.pos) < 10:
-                    food_list.remove(f); self.state = "returning"; food_found = True; break
+            for f in _food_grid.nearby(self.pos.x, self.pos.y):
+                if not f._taken and self.pos.distance_to(f.pos) < 10:
+                    try:
+                        food_list.remove(f)
+                    except ValueError:
+                        f._taken = True; continue  # already removed elsewhere
+                    f._taken = True
+                    self.state = "returning"; food_found = True; break
             if not food_found and self.pos.distance_to(self.target) <= 2:
                 self.state = "wandering"; self.wander_timer = 0
             # Give up if stuck near a leaf for too long — can't reach the food
@@ -2656,28 +4175,9 @@ class Ant:
                     self.target = pygame.Vector2(max(15, min(MAP_W-15, tx)),
                                                 max(15, min(MAP_H-15, ty)))
                     self.wander_timer = random.randint(40, 100)
-                self.wander_timer -= 1
+                self.wander_timer -= _tick
                 if self.pos.distance_to(self.target) > 1:
                     move_dir = (self.target - self.pos).normalize()
-
-        elif self.role == "aphid_farmer" and self.state == "wandering":
-            # Aphid farmers patrol near the aphid farm rather than roaming freely
-            if (aphid_farms and self.pos.distance_to(self.target) < 10) or self.wander_timer <= 0:
-                if aphid_farms:
-                    _af = aphid_farms[0]
-                    angle = random.uniform(0, math.pi * 2)
-                    r     = random.uniform(10, APHID_FARM_WANDER_RADIUS)
-                    tx    = _af.pos.x + math.cos(angle) * r
-                    ty    = _af.pos.y + math.sin(angle) * r
-                else:
-                    tx = self.pos.x + random.randint(-120, 120)
-                    ty = self.pos.y + random.randint(-120, 120)
-                self.target = pygame.Vector2(max(15, min(MAP_W-15, tx)),
-                                             max(15, min(MAP_H-15, ty)))
-                self.wander_timer = random.randint(60, 150)
-            self.wander_timer -= 1
-            if self.pos.distance_to(self.target) > 1:
-                move_dir = (self.target - self.pos).normalize()
 
         elif self.state == "lc_placing":
             # Walk to _lc_place_target, then drop the leaf there
@@ -2685,6 +4185,10 @@ class Ant:
             if tgt is None:
                 self.state = "lc_carrying"
             else:
+                # Keep self.target on the real destination: the movement step is
+                # clamped to it and highway steering reads it (a stale target froze
+                # or jittered carriers in place).
+                self.target = pygame.Vector2(tgt[0], tgt[1])
                 dist = math.hypot(self.pos.x - tgt[0], self.pos.y - tgt[1])
                 if dist < 8:
                     # Drop the leaf here
@@ -2722,6 +4226,7 @@ class Ant:
             if tgt is None:
                 self.state = "lc_carrying"
             else:
+                self.target = pygame.Vector2(tgt[0], tgt[1])   # see lc_placing note
                 dist = math.hypot(self.pos.x - tgt[0], self.pos.y - tgt[1])
                 if dist < 20:
                     # Deliver leaf
@@ -2737,9 +4242,9 @@ class Ant:
 
         # Anti-stuck
         if self.state in ("wandering", "returning", "carrying_body", "carrying_enemy", "lc_fetching", "gathering"):
-            if (gx, gy) == self.last_grid_pos: self.stuck_timer += 1
+            if (gx, gy) == self.last_grid_pos: self.stuck_timer += _tick
             else: self.last_grid_pos = (gx, gy); self.stuck_timer = 0
-            
+
             if self.stuck_timer > 90:
                 if self.state == "lc_fetching":
                     # Stuck while fetching — approach leaf from a slight angle
@@ -2776,6 +4281,105 @@ class Ant:
         if move_dir.length() > 0 and not _detour_moved:
             _step = self.speed * speed_mult
             _dist_to_tgt = self.pos.distance_to(self.target)
+            # Highways: ants travelling the same way as a nearby road steer onto it,
+            # and move ROAD_SPEED_MULT× faster while on it.
+            if _roads:
+                # Rally / siege / forage ants plan a highway detour when it's quicker:
+                # walk to the road (stage 0), ride it toward the exit point (stage 1).
+                _rt = self.target          # point the road logic steers toward
+                _rt_dist = _dist_to_tgt
+                _dest = None
+                if self.state == "wandering":
+                    if self._rally is not None and self._is_combat:
+                        _dest = (self._rally.target.pos if self._rally.kind in ("siege", "defend")
+                                 else pygame.Vector2(self._rally.point))
+                    elif self._forage_target is not None:
+                        _dest = pygame.Vector2(self._forage_target)
+                elif self.state in ("returning", "carrying_enemy") and len(anthills) > 1:
+                    _dest = self.target      # chosen home (set in the returning state)
+                if _dest is None or self.pos.distance_to(_dest) < ROAD_MIN_TRIP * 2:
+                    self._road_plan = None
+                else:
+                    self._road_plan_t -= _tick
+                    if self._road_plan_t <= 0:
+                        self._road_plan_t = ROAD_REPLAN_FRAMES
+                        _op = self._road_plan
+                        if (_op is not None and _op[1] >= 1
+                                and math.hypot(_dest.x - _op[2][0], _dest.y - _op[2][1]) < 60):
+                            pass        # already riding toward the same destination: stay the course
+                        else:
+                            _np = _plan_road_route(self.pos.x, self.pos.y, _dest.x, _dest.y)
+                            if _np is not None:
+                                _np.append((_dest.x, _dest.y))
+                            # still walking to an on-ramp: keep it unless the new one is elsewhere
+                            if not (_np and _op and _op[1] == 0 and
+                                    math.hypot(_np[0][0][0]-_op[0][0][0], _np[0][0][1]-_op[0][0][1]) < 60):
+                                self._road_plan = _np
+                    _pl = self._road_plan
+                    if _pl is not None:
+                        _wps = _pl[0]
+                        if _pl[1] == 0:
+                            _ev = pygame.Vector2(_wps[0][0] - self.pos.x, _wps[0][1] - self.pos.y)
+                            if _ev.length() < ROAD_HALF_WIDTH * 0.7:
+                                _pl[1] = 1                  # reached the road — start riding
+                            else:
+                                move_dir = _ev.normalize()  # head for the on-ramp
+                        if _pl[1] >= 1:
+                            # ride from waypoint to waypoint (junctions), then off at the last one;
+                            # move on once inside the radius where road steering lets go
+                            while _pl[1] < len(_wps) - 1 and math.hypot(_wps[_pl[1]][0] - self.pos.x,
+                                                                        _wps[_pl[1]][1] - self.pos.y) < ROAD_MIN_TRIP * 0.4 + 6:
+                                _pl[1] += 1
+                            _xv = pygame.Vector2(_wps[_pl[1]])
+                            if _pl[1] == len(_wps) - 1 and self.pos.distance_to(_xv) < 40:
+                                self._road_plan = None      # reached the off-ramp
+                            else:
+                                _rt, _rt_dist = _xv, self.pos.distance_to(_xv)
+                                if _rt_dist > 0.5:      # head for the next junction / off-ramp
+                                    move_dir = (_xv - self.pos) / _rt_dist
+                # Road proximity is refreshed every other frame (each ant on its own
+                # parity); in between the previous result is reused. Ants updated only
+                # every other frame (fast graphics) refresh on every update.
+                if _tick == 2 or pygame._frame_counter % 2 == self._rn_parity:
+                    self._rn_cache = _road_near(self.pos.x, self.pos.y)
+                _rn = self._rn_cache
+                if _rn is not None:
+                    _rd, _rux, _ruy, _rcx, _rcy, (_rax, _ray, _cux, _cuy, _rln) = _rn
+                    if _rd < ROAD_ATTRACT_DIST and _rt_dist > ROAD_MIN_TRIP * (0.4 if _rt is not self.target else 1.0):
+                        # Use the road only if it actually leads toward the target:
+                        # target lies near the road and further along it than the ant
+                        # (measured along the road's straight chord).
+                        _t_ant = (self.pos.x - _rax) * _cux + (self.pos.y - _ray) * _cuy
+                        _t_tgt = (_rt.x - _rax) * _cux + (_rt.y - _ray) * _cuy
+                        _t_tc  = 0.0 if _t_tgt < 0 else (_rln if _t_tgt > _rln else _t_tgt)
+                        _tgt_off = math.hypot(_rt.x - (_rax + _cux * _t_tc),
+                                              _rt.y - (_ray + _cuy * _t_tc))
+                        _sg = 1.0 if _t_tgt > _t_ant else -1.0
+                        # ...and the stretch of road under the ant isn't heading away from it
+                        _along_ok = ((_rux * _sg) * (_rt.x - self.pos.x) + (_ruy * _sg) * (_rt.y - self.pos.y)
+                                     > (-0.5 if _rt is not self.target else 0.0) * _rt_dist)
+                        if _along_ok and _tgt_off < 150 and abs(_t_tgt - _t_ant) > (20 if _rt is not self.target else ROAD_MIN_TRIP * 0.5):
+                            _pull = min(1.0, _rd / ROAD_HALF_WIDTH) * 0.6
+                            _nd = pygame.Vector2(_rux * _sg, _ruy * _sg) * 0.75 + move_dir * 0.25
+                            if _rd > 0.5:
+                                _nd += pygame.Vector2((_rcx - self.pos.x) / _rd, (_rcy - self.pos.y) / _rd) * _pull
+                            if _nd.length_squared() > 1e-9:
+                                move_dir = _nd.normalize()
+                    if _rd < ROAD_HALF_WIDTH:
+                        _step *= ROAD_SPEED_MULT
+            # Wandering guard-class ants turn smoothly instead of snapping to each new
+            # heading (pheromone samples flip left/right frame to frame, which made the
+            # big ants look like they were vibrating). Bigger ants turn more slowly.
+            # (Skipped on the final approach so ants settle on the spot instead of circling it.)
+            if self._is_combat and self.state == "wandering" and _dist_to_tgt > 25:
+                _k = COMBAT_TURN_SMOOTH.get(self.role, 0.45)
+                if _tick == 2: _k = 1 - (1 - _k) ** 2
+                _hd = self._head * (1 - _k) + move_dir * _k
+                if _hd.length_squared() > 1e-6:
+                    move_dir = _hd.normalize()
+                self._head = pygame.Vector2(move_dir)
+            elif move_dir.length_squared() > 1e-9:
+                self._head = pygame.Vector2(move_dir)
             # Clamp step so ant never overshoots target — prevents vibration in fast mode
             if _dist_to_tgt > 0 and _step > _dist_to_tgt:
                 _step = _dist_to_tgt
@@ -2785,7 +4389,7 @@ class Ant:
         # Sync carried objects to ant position AFTER all movement this frame
         if self.state == "carrying_body" and self.dead_body:
             self.dead_body.pos = pygame.Vector2(self.pos)
-            
+
         hit_wall = False
         if self.pos.x <= 5:               self.pos.x = 5;               hit_wall = True
         elif self.pos.x >= MAP_W-5: self.pos.x = MAP_W-5;         hit_wall = True
@@ -2804,7 +4408,8 @@ class Ant:
             self.wander_timer = random.randint(40, 80)
 
     def _die(self, dead_ants, game_stats):
-        """Mark ant dead, release any carried body, trigger Berserker death burst."""
+        """Mark ant dead, drop any carried body or leaf, and trigger a
+        Poison Ant's death burst."""
         self.alive = False
         game_stats['ants_killed'] += 1
         if self.dead_body:
@@ -2835,6 +4440,13 @@ class Ant:
             for lz in lizards:
                 if lz.alive and self.pos.distance_to(lz.pos) < POISON_ANT_DEATH_BURST_RANGE:
                     lz.take_damage(POISON_ANT_DEATH_BURST, game_stats)
+            # Enemy ants and enemy anthills are poisoned too
+            for _pe in enemy_ants:
+                if _pe.alive and self.pos.distance_to(_pe.pos) < POISON_ANT_DEATH_BURST_RANGE:
+                    _pe.take_damage(POISON_ANT_DEATH_BURST, game_stats)
+            for _peh in enemy_anthills:
+                if _peh.alive and self.pos.distance_to(_peh.pos) < POISON_ANT_DEATH_BURST_RANGE + 20:
+                    _peh.take_damage(POISON_ANT_DEATH_BURST)
 
         dead_ants.append(self)
         play_sound(sfx_ally_die)
@@ -2847,7 +4459,6 @@ class Ant:
         cx, cy  = int(self.pos.x - cam_x), int(self.pos.y - cam_y)
         ar      = math.radians(self.angle)
         ca, sa  = math.cos(ar), math.sin(ar)
-        px, py  = -sa, ca
 
         # Fast graphics: skip all animation, draw 3 plain circles only
         if fast_graphics:
@@ -2873,61 +4484,29 @@ class Ant:
                                        (int(_lx2+_lca2*_along2), int(_ly2+_lsa2*_along2)), _r2)
             return
 
-        bob       = math.sin(self.leg_phase*1.5)*0.6
-        size_mult = 1.0
-        
-        # --- Forager line: dark grey (base) → near-black (top) ---
-        if   self.role == "hauler": body_col=( 18, 18, 18); leg_col=(  8,  8,  8); eye_col=(140,140,140); size_mult=2.1; sol=False
-        elif self.role == "porter":  body_col=( 30, 30, 30); leg_col=( 16, 16, 16); eye_col=(130,130,130); size_mult=1.8; sol=False
-        elif self.role == "carrier":  body_col=( 48, 48, 48); leg_col=( 28, 28, 28); eye_col=(125,125,125); size_mult=1.5; sol=False
-        elif self.role == "scout": body_col=( 65, 65, 65); leg_col=( 42, 42, 42); eye_col=(120,120,120); size_mult=1.2; sol=False
-        # Scavenger branch: warm brown
-        elif self.role == "leaf_cutter":   body_col=( 40, 160, 40); leg_col=( 20, 110, 20); eye_col=(200,255,200); size_mult=1.4; sol=False
-        elif self.role == "aphid_farmer":   body_col=( 20, 180, 140); leg_col=( 10, 120,  90); eye_col=(180,255,230); size_mult=1.7; sol=False
-        elif self.role == "harvester":     body_col=(140, 85, 30); leg_col=( 95, 55, 15); eye_col=(255,210,140); size_mult=1.6; sol=False
-        elif self.role == "scavenger":     body_col=(115, 68, 22); leg_col=( 78, 44, 12); eye_col=(240,195,120); size_mult=1.3; sol=False
-        # --- Soldier line: deep crimson → blazing orange-gold ---
-        elif self.role == "super_major":    body_col=(255,160, 20); leg_col=(195,105,  8); eye_col=(255,255,220); size_mult=2.7; sol=True
-        elif self.role == "major_soldier":   body_col=(240,100, 10); leg_col=(180, 60,  5); eye_col=(255,240,180); size_mult=2.2; sol=True
-        elif self.role == "soldier":   body_col=(220, 50, 20); leg_col=(160, 25,  8); eye_col=(255,220,140); size_mult=1.8; sol=True
-        elif self.role == "fire_ant":      body_col=(195, 30, 15); leg_col=(140, 12,  6); eye_col=(255,200,100); size_mult=1.4; sol=True
-        elif self.role == "guard":       body_col=(160, 20, 10); leg_col=(110, 10,  5); eye_col=(255,180, 80); size_mult=1.0; sol=True
-        # Undertaker branch: black body, green eyes deepening each tier
-        elif self.role == "necrophorist":   body_col=( 18, 30, 18); leg_col=(  8, 15,  8); eye_col=( 50,255, 80); size_mult=1.8; sol=False
-        elif self.role == "gravekeeper":   body_col=( 25, 42, 25); leg_col=( 12, 22, 12); eye_col=( 60,220, 70); size_mult=1.5; sol=False
-        elif self.role == "undertaker":    body_col=( 35, 55, 35); leg_col=( 18, 30, 18); eye_col=( 70,190, 60); size_mult=1.2; sol=False
-        # Poison Ant: vivid magenta
-        elif self.role == "poison_ant":     body_col=(185, 20,160); leg_col=(130,  8,110); eye_col=(255,180,255); size_mult=1.0; sol=True
-        # Base forager fallback
-        else:                              body_col=( 85, 85, 85); leg_col=( 55, 55, 55); eye_col=(115,115,115); sol=False
-            
-        for j, along in enumerate((-2,1,4)):
-            for side in (-1,1):
-                wave = math.sin(self.leg_phase+j*1.1*side)*1.5
-                bx=int(cx+ca*along*size_mult+px*2*size_mult*side); by=int(cy+sa*along*size_mult+py*2*size_mult*side+bob)
-                pygame.draw.line(surface,leg_col,(bx,by),(int(bx+px*3*size_mult*side+ca*wave), int(by+py*3*size_mult*side+sa*wave)), max(1, int(size_mult*0.8)))
-                
-        abx=int(cx-ca*5*size_mult); aby=int(cy-sa*5*size_mult+bob)
-        pygame.draw.circle(surface,body_col,(abx,aby), int((4 if sol else 3) * size_mult))
-        
-        pygame.draw.circle(surface,body_col,(int(cx+bob*px*0.3), int(cy+bob*py*0.3+bob)), int(2 * size_mult))
-        
-        hx=int(cx+ca*5*size_mult); hy=int(cy+sa*5*size_mult+bob)
-        pygame.draw.circle(surface,body_col,(hx,hy), int((4 if sol else 3) * size_mult))
-        
-        for s in (-1,1):
-            pygame.draw.circle(surface,eye_col,(int(hx+px*1.8*size_mult*s+ca*size_mult), int(hy+py*1.8*size_mult*s+sa*size_mult)), max(1, int(1*size_mult)))
-            ax1=int(hx+px*1.5*size_mult*s); ay1=int(hy+py*1.5*size_mult*s+bob)
-            pygame.draw.line(surface,leg_col,(ax1,ay1),(int(ax1+ca*3*size_mult+px*1.5*size_mult*s), int(ay1+sa*3*size_mult+py*1.5*size_mult*s)), max(1, int(size_mult*0.8)))
-            pygame.draw.circle(surface,body_col,(int(ax1+ca*3*size_mult+px*1.5*size_mult*s), int(ay1+sa*3*size_mult+py*1.5*size_mult*s)), max(1, int(size_mult*0.8)))
-            
-        if sol:
-            for s in (-1,1):
-                mx1=int(hx+px*2*size_mult*s+ca*size_mult); my1=int(hy+py*2*size_mult*s+sa*size_mult+bob)
-                pygame.draw.line(surface,body_col,(mx1,my1),(int(mx1+ca*3*size_mult+px*size_mult*s), int(my1+sa*3*size_mult+py*size_mult*s)), max(1, int(1*size_mult)))
-        
-        if self.state == "returning":
-            pygame.draw.circle(surface,(80,255,80),(int(abx-ca*4*size_mult), int(aby-sa*4*size_mult+bob)), max(1, int(2*size_mult)))
+        # Best graphics: blit a cached sprite of this ant (role, heading, leg pose,
+        # food dot) instead of drawing ~20 shapes per ant every frame. Sprites are
+        # drawn with exactly the same shapes, at headings rounded to a few degrees
+        # and leg poses rounded to 1/16 of the leg cycle (well under a pixel).
+        _look = _ANT_LOOK.get(self.role, _ANT_LOOK_DEFAULT)
+        size_mult = _look[3]
+        _na = _look[5]
+        _ak = int(round(self.angle * _na / 360.0)) % _na
+        _pk = int(round((self.leg_phase % _ANT_PHASE_PERIOD) * (_ANT_PHASE_STEPS / _ANT_PHASE_PERIOD))) % _ANT_PHASE_STEPS
+        _key = (self.role, _ak, _pk)
+        _spr = _ANT_SPRITES.get(_key)
+        if _spr is None:
+            _spr = _build_ant_sprite(_look, _ak * 360.0 / _na, _pk * _ANT_PHASE_PERIOD / _ANT_PHASE_STEPS)
+            _ANT_SPRITES[_key] = _spr
+        _R = _look[6]
+        surface.blit(_spr, (cx - _R, cy - _R))
+        if self.state == "returning":       # green food dot behind the abdomen
+            _qa = math.radians(_ak * 360.0 / _na)
+            _qc, _qs = math.cos(_qa), math.sin(_qa)
+            _qb = math.sin(_pk * _ANT_PHASE_PERIOD / _ANT_PHASE_STEPS * 1.5) * 0.6
+            _abx = int(cx - _qc*5*size_mult); _aby = int(cy - _qs*5*size_mult + _qb)
+            pygame.draw.circle(surface, (80,255,80), (int(_abx - _qc*4*size_mult), int(_aby - _qs*4*size_mult + _qb)),
+                               max(1, int(2*size_mult)))
 
         # Leaf-cutter / aphid-farmer: draw a mini oak leaf above the ant when carrying
         if self.role in ("leaf_cutter", "aphid_farmer") and self._carried_leaf is not None:
@@ -2960,58 +4539,188 @@ class Ant:
 # Pre-renders a detailed dirt mound at construction time.
 # Ants return here to deposit food and bodies.
 # ===========================================================================
+# ---------------------------------------------------------------------------
+# Anthill mound artwork (shared by player and enemy anthills).
+# Purely visual: the mound is drawn ~1.5x larger than before, but collision,
+# click and attack distances still use each anthill's position and code radii.
+# Drawn at 2x resolution then smooth-scaled down for soft, anti-aliased edges.
+# ---------------------------------------------------------------------------
+ANTHILL_DRAW_SCALE = 1.5          # visual size relative to the original 64x40 px mound
+_MOUND_PALETTES = {
+    # base (darkest) -> top (lightest), granule colours, entrance, spoil/pebble tint
+    "player": dict(layers=[(92, 60, 26), (112, 75, 34), (132, 90, 43), (152, 106, 53),
+                           (170, 121, 63), (186, 137, 75), (200, 152, 88)],
+                   dark=(78, 50, 22), light=(214, 172, 112), mid=(150, 104, 52),
+                   hole=((40, 22, 8), (20, 10, 3), (8, 4, 1)), rim=(222, 182, 122),
+                   spoil=[(176, 132, 80), (196, 156, 102), (158, 116, 68)],
+                   pebble=[(158, 146, 128), (138, 126, 108), (176, 164, 140)],
+                   twig=(86, 58, 28)),
+    "enemy":  dict(layers=[(70, 18, 9), (88, 26, 12), (106, 34, 15), (124, 43, 18),
+                           (142, 52, 21), (158, 62, 25), (172, 72, 29)],
+                   dark=(58, 14, 7), light=(196, 96, 48), mid=(124, 42, 18),
+                   hole=((28, 6, 2), (12, 2, 1), (4, 0, 0)), rim=(205, 110, 60),
+                   spoil=[(150, 62, 30), (170, 80, 42), (132, 50, 24)],
+                   pebble=[(120, 104, 98), (100, 86, 82), (140, 124, 116)],
+                   twig=(64, 26, 12)),
+}
+
+ANTHILL_VARIANTS = 6               # distinct mound shapes in the library (per colour scheme)
+_mound_cache = {}
+
+def _mound_variant(x, y):
+    """Variant index from an anthill's position. A site keeps the same mound
+    shape whether it's an enemy hill, defeated, or reclaimed by the player."""
+    return ((int(round(x)) * 73856093) ^ (int(round(y)) * 19349663)) % ANTHILL_VARIANTS
+
+def _mound_surface(x, y, kind):
+    """(surface, visual_half_height) for an anthill at (x, y), from the shared library."""
+    key = (kind, _mound_variant(x, y))
+    if key not in _mound_cache:
+        surf, top = _build_mound_surface(key[1], kind)
+        _mound_cache[key] = (surf.convert_alpha(), top)
+    return _mound_cache[key]
+
+def _build_mound_surface(variant, kind):
+    """Draw library mound #variant in the given colour scheme. Shape, texture and
+    entrance placement depend only on the variant, so player/enemy versions of
+    the same variant are identical apart from colour."""
+    pal = _MOUND_PALETTES[kind]
+    rng = random.Random(9173 + variant * 7919)
+    k   = 2                                     # supersample factor
+    sc  = ANTHILL_DRAW_SCALE * k
+    RX  = 32 * sc * rng.uniform(0.92, 1.08)     # per-variant proportions
+    RY  = 20 * sc * rng.uniform(0.90, 1.10)
+    S   = int((max(RX, RY * 1.6) + 26 * sc) * 2)
+    cx, cy = S // 2, S // 2
+    surf = pygame.Surface((S, S), pygame.SRCALPHA)
+
+    # Irregular outline: radius wobble from a few random harmonics
+    harm = [(h, rng.uniform(0.025, 0.07) / (h * 0.5), rng.uniform(0, math.tau)) for h in (2, 3, 5, 7)]
+    lean = rng.uniform(-0.12, 0.12)             # slight lopsided bulge
+    def outline(f, ox=0.0, oy=0.0, jitter=0.0):
+        """Mound outline scaled by f and shifted by (ox, oy)."""
+        pts = []
+        for i in range(72):
+            t = i / 72 * math.tau
+            r = 1.0 + sum(a * math.sin(h * t + ph) for h, a, ph in harm) + lean * math.cos(t)
+            r *= f * (1.0 + (rng.uniform(-jitter, jitter) if jitter else 0.0))
+            pts.append((cx + ox + math.cos(t) * RX * r, cy + oy + math.sin(t) * RY * r))
+        return pts
+    def inside(x, y, f=1.0):
+        """True if (x, y) lies within the outline scaled by f."""
+        t = math.atan2((y - cy) / RY, (x - cx) / RX)
+        r = 1.0 + sum(a * math.sin(h * t + ph) for h, a, ph in harm) + lean * math.cos(t)
+        return math.hypot((x - cx) / RX, (y - cy) / RY) < r * f
+
+    # Soft ground shadow (several faint layers, offset down-right)
+    for i in range(6):
+        g = 1.0 + i * 0.07
+        sh = pygame.Surface((S, S), pygame.SRCALPHA)
+        pygame.draw.polygon(sh, (0, 0, 0, 16), outline(g, 4*sc, 6*sc))
+        surf.blit(sh, (0, 0))
+
+    # Ring of excavated soil grains, heavier on one side (where ants dump spoil)
+    dump = rng.uniform(0, math.tau)
+    for _ in range(int(280 * ANTHILL_DRAW_SCALE)):
+        a = rng.uniform(0, math.tau)
+        bias = 0.5 + 0.5 * math.cos(a - dump)
+        d = rng.uniform(0.92, 1.25 + 0.25 * bias)
+        x = cx + math.cos(a) * RX * d
+        y = cy + math.sin(a) * RY * d + 3*sc
+        pygame.draw.circle(surf, rng.choice(pal["spoil"]), (int(x), int(y)), int(rng.uniform(0.6, 1.4) * k))
+
+    # Dome body: irregular layers shrinking toward a light source up-left
+    n = len(pal["layers"])
+    for i, col in enumerate(pal["layers"]):
+        f = 1.0 - i / n * 0.80
+        pygame.draw.polygon(surf, col, outline(f, -i * 1.1 * sc, -i * 1.5 * sc, jitter=0.015))
+
+    # Granular texture: dark grains low/right, bright grains high/left
+    for _ in range(int(560 * ANTHILL_DRAW_SCALE)):
+        a = rng.uniform(0, math.tau); r = math.sqrt(rng.random())
+        x = cx + math.cos(a) * RX * r * 1.1; y = cy + math.sin(a) * RY * r * 1.1
+        if not inside(x, y, 0.97): continue
+        lit = (-(x - cx) / RX - (y - cy) / RY) * 0.5 + rng.uniform(-0.45, 0.45)
+        col = pal["light"] if lit > 0.35 else (pal["dark"] if lit < -0.35 else pal["mid"])
+        pygame.draw.circle(surf, col, (int(x), int(y)), int(rng.uniform(0.7, 1.6) * k))
+
+    # Pebbles and twigs worked into the slope
+    for _ in range(rng.randint(9, 16)):
+        a = rng.uniform(0, math.tau); d = rng.uniform(0.5, 0.92)
+        x = cx + math.cos(a) * RX * d; y = cy + math.sin(a) * RY * d
+        w, h = rng.uniform(3, 6) * sc * 0.7, rng.uniform(2, 4) * sc * 0.7
+        pc = rng.choice(pal["pebble"])
+        pygame.draw.ellipse(surf, pc, (x - w/2, y - h/2, w, h))
+        pygame.draw.ellipse(surf, tuple(min(255, c + 30) for c in pc), (x - w/2 + w*0.15, y - h/2, w*0.5, h*0.45))
+    for _ in range(rng.randint(3, 7)):
+        a = rng.uniform(0, math.tau); d = rng.uniform(0.3, 0.85)
+        x = cx + math.cos(a) * RX * d; y = cy + math.sin(a) * RY * d
+        ang = rng.uniform(0, math.pi); ln = rng.uniform(6, 11) * sc * 0.6
+        pygame.draw.line(surf, pal["twig"], (x, y), (x + math.cos(ang)*ln, y + math.sin(ang)*ln*0.6), max(1, k))
+
+    # Entrance crater near the top of the dome (position and size vary), lit lower rim
+    ex, ey = cx + rng.uniform(-6, 3) * sc, cy + rng.uniform(-7, -3) * sc
+    hw, hh = rng.uniform(7.5, 10) * sc, rng.uniform(5, 6.5) * sc
+    rim = []
+    for i in range(36):
+        t = i / 36 * math.tau
+        r = 1.0 + 0.08 * math.sin(3 * t + variant) + rng.uniform(-0.04, 0.04)
+        rim.append((ex + math.cos(t) * hw * 1.25 * r, ey + math.sin(t) * hh * 1.25 * r + hh * 0.12))
+    pygame.draw.polygon(surf, pal["rim"], rim)
+    pygame.draw.ellipse(surf, pal["layers"][-1], (ex - hw*1.12, ey - hh*1.2, hw*2.24, hh*2.15))
+    for (c, f) in zip(pal["hole"], (1.0, 0.72, 0.45)):
+        pygame.draw.ellipse(surf, c, (ex - hw*f, ey - hh*f, hw*2*f, hh*2*f))
+    # 0-2 small side entrances
+    for _ in range(rng.choice((0, 1, 1, 2))):
+        a = rng.uniform(-0.3, math.pi + 0.3); d = rng.uniform(0.45, 0.7)
+        sx, sy = cx + math.cos(a) * RX * d, cy + math.sin(a) * RY * d
+        pygame.draw.ellipse(surf, pal["hole"][0], (sx - 3*sc, sy - 2*sc, 6*sc, 4*sc))
+        pygame.draw.ellipse(surf, pal["hole"][2], (sx - 1.8*sc, sy - 1.2*sc, 3.6*sc, 2.4*sc))
+
+    out = pygame.transform.smoothscale(surf, (S // k, S // k))
+    return out, int(RY * 1.15 / k) + 6
+
+
 class Anthill:
+    """A player anthill (nest). New ants appear here and food is brought here."""
     def __init__(self, x, y):
         self.pos        = pygame.Vector2(x, y)
         self.rect       = pygame.Rect(x-20, y-20, 40, 40)
-        self.last_spawn = pygame.time.get_ticks()
         self.health     = PLAYER_ANTHILL_MAX_HEALTH
         self.max_health = PLAYER_ANTHILL_MAX_HEALTH
-        self._surf      = self._build_surface()
+        self.under_attack_timer = 0     # >0 while recently hit; nearby guards defend
+        self.threat     = None          # enemy nearest the anthill while under attack
+        self._surf      = self._build_surface().convert_alpha()
 
     def _build_surface(self):
-        rng=random.Random(int(self.pos.x*31+self.pos.y*17))
-        S=90; cx=cy=S//2
-        surf=pygame.Surface((S,S),pygame.SRCALPHA)
-        shadow=pygame.Surface((S,S),pygame.SRCALPHA)
-        pygame.draw.ellipse(shadow,(0,0,0,50),(cx-34,cy-10,68,22)); surf.blit(shadow,(0,0))
-        for rx,ry,col in [(32,20,(100,65,25)),(27,17,(128,85,38)),(22,14,(152,102,50)),
-                           (16,10,(172,118,62)),(10,6,(192,136,74)),(5,3,(210,158,92))]:
-            pygame.draw.ellipse(surf,col,(cx-rx,cy-ry,rx*2,ry*2))
-        for _ in range(70):
-            tx=cx+rng.randint(-24,24); ty=cy+rng.randint(-14,14)
-            pygame.draw.circle(surf,rng.choice([(95,60,20),(145,95,44),(180,128,65)]),(tx,ty),rng.randint(1,3))
-        for _ in range(12):
-            a=rng.uniform(0,math.pi*2); d=rng.uniform(24,31)
-            px2=int(cx+math.cos(a)*d); py2=int(cy+math.sin(a)*d*0.52)
-            pcol=rng.choice([(158,138,108),(138,118,92),(172,152,118)])
-            pw,ph2=rng.randint(4,7),rng.randint(3,5)
-            pygame.draw.ellipse(surf,pcol,(px2-pw//2,py2-ph2//2,pw,ph2))
-        pygame.draw.ellipse(surf,(38,20,6),(cx-8,cy-3,16,11))
-        pygame.draw.ellipse(surf,(18,8,2), (cx-5,cy-2,11,8))
-        pygame.draw.ellipse(surf,(8,3,0),  (cx-3,cy-1,7,5))
-        for i in range(14):
-            a=math.pi*1.1+i*0.08
-            surf.set_at((int(cx+math.cos(a)*18), int(cy+math.sin(a)*11)),(218,172,105,200))
-        for _ in range(4):
-            a=rng.uniform(math.pi*0.6,math.pi*1.4); d=rng.uniform(10,20)
-            tx=int(cx+math.cos(a)*d); ty=int(cy+math.sin(a)*d*0.6)
-            tx2=int(tx+math.cos(a+rng.uniform(-0.4,0.4))*rng.randint(5,9))
-            ty2=int(ty+math.sin(a+rng.uniform(-0.4,0.4))*rng.randint(3,6))
-            pygame.draw.line(surf,(80,50,20),(tx,ty),(tx2,ty2),1)
+        """Mound artwork in the player's colours."""
+        surf, self._vis_top = _mound_surface(self.pos.x, self.pos.y, "player")
         return surf
 
-    def update(self, ant_list):
-        pass  # auto-spawning removed; ants are created manually by the player
+    def update(self):
+        """Track attacks so nearby combat ants can come to the anthill's defence."""
+        if self.under_attack_timer > 0:
+            self.under_attack_timer -= 1
+            if self.threat is None or not self.threat.alive or pygame._frame_counter % 10 == 0:
+                _best, _bd = None, 160
+                for _e in _enemy_grid.nearby(self.pos.x, self.pos.y, radius=2):
+                    if not _e.alive: continue
+                    _d = self.pos.distance_to(_e.pos)
+                    if _d < _bd:
+                        _best, _bd = _e, _d
+                self.threat = _best
+        else:
+            self.threat = None
 
     def draw(self, surface):
+        """Draw the mound, its health bar when damaged, and its name."""
         S=self._surf.get_width()
         surface.blit(self._surf,(int(self.pos.x - cam_x)-S//2, int(self.pos.y - cam_y)-S//2))
         # Draw health bar only when damaged
         if self.health < self.max_health:
             _bw = 60; _bh = 5
             _bx = int(self.pos.x - cam_x) - _bw//2
-            _by = int(self.pos.y - cam_y) - S//2 - 10
+            _by = int(self.pos.y - cam_y) - self._vis_top - 10
             pygame.draw.rect(surface, (80, 20, 20), (_bx, _by, _bw, _bh))
             pygame.draw.rect(surface, (200, 80, 30),
                              (_bx, _by, int(_bw * self.health / self.max_health), _bh))
@@ -3024,26 +4733,10 @@ class Anthill:
                                     (255, 220, 80) if _is_naming_this else (220, 200, 140))
             _name_offset = (5 + 5 + 3) if self.health < self.max_health else 2  # clear health bar
             surface.blit(_ns, (int(self.pos.x - cam_x) - _ns.get_width()//2,
-                               int(self.pos.y - cam_y) - S//2 - _ns.get_height() - _name_offset))
+                               int(self.pos.y - cam_y) - self._vis_top - _ns.get_height() - _name_offset))
 
 
 # ===========================================================================
-# --- Constants --------------------------------------------------------------
-ENEMY_ANT_MAX_HEALTH    = 330.0  # HP of each enemy ant
-ENEMY_ANT_SPEED         = 1.6    # slightly faster than base player ants
-ENEMY_ANT_DAMAGE        = 69.3  # damage per hit to player ants and anthill
-ENEMY_ANT_ATTACK_RANGE  = 14     # pixel radius for melee contact
-ENEMY_ANT_ATTACK_COOL   = 50     # frames between attacks
-ENEMY_ANT_REGEN_RATE    = 0.08   # HP regenerated per frame when not attacking
-ENEMY_ANT_HUNT_RANGE    = 350    # px radius enemy ants use to detect and hunt player entities
-ENEMY_ANT_RETURN_DIST   = 900    # legacy; return-home check is disabled — ants pursue freely
-ENEMY_ANT_HILL_DAMAGE   = 5.0    # damage per hit to player anthill
-
-ENEMY_ANTHILL_MAX_HEALTH   = 17250.0  # HP of each enemy anthill
-ENEMY_ANTHILL_SPAWN_INTERVAL = 497   # frames between normal enemy ant spawns
-ENEMY_ANTHILL_MAX_ANTS      = 8      # max live enemy ants per colony at once
-ENEMY_ANTHILL_INITIAL_ANTS  = 3      # ants spawned immediately on placement
-
 # Body colours for enemy ants — dark red/maroon to distinguish from player ants
 # Enemy ants: vivid orange-red body, dark legs, bright white eyes
 _ENEMY_ANT_BODY  = (200,  50,  10)   # deep orange-red
@@ -3051,10 +4744,58 @@ _ENEMY_ANT_LEG   = ( 80,  20,   5)   # dark brown
 _ENEMY_ANT_EYE   = (255, 255, 200)   # bright near-white
 _ENEMY_ANT_MAND  = (255, 180,  50)   # gold mandibles to look aggressive
 
+# Enemy ant sprite cache (best graphics): same shapes as before, built once per
+# heading / leg pose and then blitted.
+_ENEMY_SPRITES = {}
+_ENEMY_SPR_R   = 19
+def _build_enemy_ant_sprite(angle, leg_phase):
+    """Draw one enemy ant at the given heading and leg pose (cached sprite)."""
+    R = _ENEMY_SPR_R
+    surface = pygame.Surface((2 * R + 1, 2 * R + 1), 0, 8)
+    surface.set_palette([_ANT_SPRITE_KEY, _ENEMY_ANT_BODY, _ENEMY_ANT_LEG, _ENEMY_ANT_EYE, _ENEMY_ANT_MAND] + [(0, 0, 0)] * 251)
+    surface.fill(_ANT_SPRITE_KEY)
+    cx = cy = R
+    ar = math.radians(angle)
+    ca, sa = math.cos(ar), math.sin(ar)
+    px, py = -sa, ca
+    size_mult = 1.4   # larger than player ants to be visually distinct
+    # Legs
+    for j, along in enumerate((-2, 1, 4)):
+        for side in (-1, 1):
+            bx = int(cx + ca*along*size_mult + px*2*size_mult*side)
+            by = int(cy + sa*along*size_mult + py*2*size_mult*side)
+            leg_ph = leg_phase + j * 0.8 + (0 if side == 1 else math.pi)
+            sp = 3.5 + math.sin(leg_ph) * 1.5
+            pygame.draw.line(surface, _ENEMY_ANT_LEG, (bx, by),
+                             (int(bx + px*sp*size_mult), int(by + py*sp*size_mult)),
+                             max(1, int(size_mult)))
+    # Body segments — slightly larger head
+    abx = int(cx - ca*5*size_mult); aby = int(cy - sa*5*size_mult)
+    pygame.draw.circle(surface, _ENEMY_ANT_BODY, (abx, aby), int(3*size_mult))
+    pygame.draw.circle(surface, _ENEMY_ANT_BODY, (cx, cy), int(2*size_mult))
+    hx = int(cx + ca*5*size_mult); hy = int(cy + sa*5*size_mult)
+    pygame.draw.circle(surface, _ENEMY_ANT_BODY, (hx, hy), int(5*size_mult))  # bigger head
+    # Bright eyes
+    for s in (-1, 1):
+        pygame.draw.circle(surface, _ENEMY_ANT_EYE,
+                           (int(hx + px*1.8*size_mult*s + ca*size_mult),
+                            int(hy + py*1.8*size_mult*s + sa*size_mult)),
+                           max(1, int(size_mult*1.2)))
+    # Gold mandibles — distinctive aggressive look
+    for s in (-1, 1):
+        mx1 = int(hx + px*2*size_mult*s + ca*size_mult)
+        my1 = int(hy + py*2*size_mult*s + sa*size_mult)
+        pygame.draw.line(surface, _ENEMY_ANT_MAND, (mx1, my1),
+                         (int(mx1 + ca*4*size_mult + px*1.5*size_mult*s),
+                          int(my1 + sa*4*size_mult + py*1.5*size_mult*s)),
+                         max(2, int(1.5*size_mult)))
+    surface.set_colorkey(_ANT_SPRITE_KEY, pygame.RLEACCEL)
+    return surface
+
 
 class QueenAnt:
-    """A royal queen ant walking from the original anthill to a captured enemy
-    anthill. Once she arrives the enemy anthill becomes a second player anthill.
+    """A royal queen ant walking from the player's nearest anthill to a defeated
+    enemy anthill, which becomes a new player anthill when she arrives.
     If she dies the player can spend QUEEN_COST again to send another."""
 
     def __init__(self, start_pos, target_anthill):
@@ -3068,6 +4809,32 @@ class QueenAnt:
         self.speed          = QUEEN_SPEED
         self.angle          = 0.0
         self.leg_phase      = 0.0
+        self._road_plan     = None   # [waypoints, stage, destination] like worker ants
+        self._plan_key      = None   # highway network the plan was made for
+
+    def _move_dir(self, dest):
+        """Direction to walk this frame and whether she's on a highway. If the
+        highways make the trip quicker she walks to the nearest on-ramp, follows
+        the roads' exact curves through the junctions, then walks the rest."""
+        if _roads and self._plan_key is not _roads_key:
+            self._plan_key = _roads_key
+            pts = _road_route_polyline(self.pos.x, self.pos.y, dest.x, dest.y)
+            self._road_plan = [pts, 0] if pts and len(pts) >= 2 else None
+        pl = self._road_plan if _roads else None
+        if pl is not None:
+            pts, i = pl
+            # advance past points she has reached (closer than one step)
+            while i < len(pts) and math.hypot(pts[i][0] - self.pos.x, pts[i][1] - self.pos.y) < max(3.0, self.speed * ROAD_SPEED_MULT):
+                i += 1
+            pl[1] = i
+            if i >= len(pts):
+                self._road_plan = None
+            else:
+                g = pygame.Vector2(pts[i]) - self.pos
+                if g.length_squared() > 1e-9:
+                    return g.normalize(), i >= 1        # on the road once past the on-ramp
+        g = dest - self.pos
+        return (g.normalize() if g.length_squared() > 1e-9 else pygame.Vector2(0, 0)), False
 
     def update(self, enemy_ants, beetles, caterpillars, lizards, antlions):
         """Move toward the target anthill; take damage from enemies en route."""
@@ -3076,7 +4843,11 @@ class QueenAnt:
         dest = self.target_anthill.pos
         dist = self.pos.distance_to(dest)
         if dist > 6:
-            move = (dest - self.pos).normalize() * self.speed
+            _md, _on_road = self._move_dir(dest)
+            _spd = self.speed * (ROAD_SPEED_MULT if _on_road else 1.0)
+            move = _md * min(_spd, dist)
+            if move.length_squared() < 1e-9:
+                move = (dest - self.pos).normalize() * min(self.speed, dist)
             self.pos += move
             self.angle = math.degrees(math.atan2(move.y, move.x))
             self.leg_phase += 0.18
@@ -3084,11 +4855,15 @@ class QueenAnt:
             self.pos.y = max(5, min(MAP_H - 5, self.pos.y))
         else:
             # Arrived — only convert if the target anthill is actually defeated
-            if not self.target_anthill.alive:
+            if any(h.pos.distance_to(dest) < 40 for h in anthills):
+                self.alive = False      # another queen (dev command) already settled here
+            elif not self.target_anthill.alive:
                 new_ah = Anthill(self.target_anthill.pos.x, self.target_anthill.pos.y)
                 anthills.append(new_ah)
                 self.alive = False  # queen's job is done
                 play_sound(sfx_queen)
+                _push_event("Your queen founded a new colony!", (255, 215, 90))
+                game_stats['anthills_captured'] = game_stats.get('anthills_captured', 0) + 1
             else:
                 # Target is still alive (e.g. dev mode targeting a live anthill);
                 # queen waits nearby and does nothing until it falls
@@ -3107,6 +4882,7 @@ class QueenAnt:
                 self.alive = False
                 global defeated_anthills_available
                 defeated_anthills_available += 1  # player may try again
+                _push_event("Your queen was killed on the way", (255, 110, 90))
 
     def draw(self, surface):
         """Draw the queen as an oversized super major — black body, gold outline, pulsing aura."""
@@ -3256,9 +5032,10 @@ class EnemyAnt:
             if game_stats is not None:
                 game_stats['score'] += 15
 
-    def update(self, player_ants, player_anthills, game_stats):
-        """AI tick: wander → hunt player ants/anthill → attack → return home.
-        Also fights beetles and caterpillars that get in range.
+    def update(self, player_anthills, game_stats):
+        """AI tick: wander (mostly toward the player's anthills) → hunt the nearest
+        ant or anthill → attack. Hunts without a distance limit from home, and also
+        fights beetles and caterpillars that get in range.
         Uses the _ant_grid spatial lookup for efficient player ant detection."""
         if not self.alive:
             return
@@ -3301,8 +5078,8 @@ class EnemyAnt:
             for _a in _ant_grid.nearby(self.pos.x, self.pos.y, radius=1):
                 if _a.alive and self.pos.distance_to(_a.pos) < _atk_range:
                     _a.health -= ENEMY_ANT_DAMAGE
-                    if _a.health <= 0:
-                        _a.alive = False
+                    # (the ant dies in its own update via _die(), like other enemy
+                    #  kills — leaving a corpse and triggering poison bursts)
                     self.attack_timer = ENEMY_ANT_ATTACK_COOL
                     _hit = True
                     break
@@ -3327,6 +5104,15 @@ class EnemyAnt:
                 for _ah in player_anthills:
                     if self.pos.distance_to(_ah.pos) < _atk_range + 20:
                         _ah.health = max(0, _ah.health - ENEMY_ANT_HILL_DAMAGE)
+                        if _ah.under_attack_timer == 0 and \
+                                pygame._frame_counter - getattr(_ah, "_last_alert_fr", -99999) > 900:
+                            _ah._last_alert_fr = pygame._frame_counter   # at most one alert per 900 frames
+                            _nm = colony_names.get(id(_ah), "")
+                            _push_event((f"{_nm} is" if _nm else "An anthill is") + " under attack!", (255, 90, 90))
+                            play_sound(sfx_alarm)
+                        _ah.under_attack_timer = DEFEND_ALERT_FRAMES
+                        if _ah.threat is None or not _ah.threat.alive:
+                            _ah.threat = self
                         self.attack_timer = ENEMY_ANT_ATTACK_COOL
                         break
 
@@ -3363,7 +5149,7 @@ class EnemyAnt:
                     nearest_d, nearest = d, _ah
             if nearest is not None:
                 self.state = "hunting"
-                self.target = pygame.Vector2(getattr(nearest, 'pos', nearest.pos))
+                self.target = pygame.Vector2(nearest.pos)
 
         elif self.state == "hunting":
             # Sticky target: only switch targets when lock expires or target is gone
@@ -3406,16 +5192,6 @@ class EnemyAnt:
                     if nearest_d > 1:
                         move_dir = (tgt_pos - self.pos).normalize()
 
-            # No return distance limit — enemy ants pursue until they find a target
-
-        elif self.state == "returning":
-            self.target = pygame.Vector2(self.home_pos)
-            dist_home = self.pos.distance_to(self.home_pos)
-            if dist_home < 20:
-                self.state = "wandering"
-            else:
-                move_dir = (self.home_pos - self.pos).normalize()
-
         # Move and clamp
         if move_dir.length() > 0:
             self.pos += move_dir * self.speed
@@ -3424,15 +5200,12 @@ class EnemyAnt:
                 self.leg_phase += 0.18
         self.pos.x = max(5, min(MAP_W - 5, self.pos.x))
         self.pos.y = max(5, min(MAP_H - 5, self.pos.y))
-        self.pos.y = max(5, min(MAP_H - 5, self.pos.y))
 
     def draw(self, surface):
+        """Draw the ant and its health bar."""
         if not self.alive:
             return
         cx, cy = int(self.pos.x - cam_x), int(self.pos.y - cam_y)
-        ar = math.radians(self.angle)
-        ca, sa = math.cos(ar), math.sin(ar)
-        px, py = -sa, ca
 
         if fast_graphics:
             pygame.draw.circle(surface, _ENEMY_ANT_BODY, (cx, cy), 5)
@@ -3440,37 +5213,14 @@ class EnemyAnt:
                              (cx - 10, cy - 12, int(20 * self.health / self.max_health), 2))
             return
 
-        size_mult = 1.4   # larger than player ants to be visually distinct
-        # Legs
-        for j, along in enumerate((-2, 1, 4)):
-            for side in (-1, 1):
-                bx = int(cx + ca*along*size_mult + px*2*size_mult*side)
-                by = int(cy + sa*along*size_mult + py*2*size_mult*side)
-                leg_ph = self.leg_phase + j * 0.8 + (0 if side == 1 else math.pi)
-                sp = 3.5 + math.sin(leg_ph) * 1.5
-                pygame.draw.line(surface, _ENEMY_ANT_LEG, (bx, by),
-                                 (int(bx + px*sp*size_mult), int(by + py*sp*size_mult)),
-                                 max(1, int(size_mult)))
-        # Body segments — slightly larger head
-        abx = int(cx - ca*5*size_mult); aby = int(cy - sa*5*size_mult)
-        pygame.draw.circle(surface, _ENEMY_ANT_BODY, (abx, aby), int(3*size_mult))
-        pygame.draw.circle(surface, _ENEMY_ANT_BODY, (cx, cy), int(2*size_mult))
-        hx = int(cx + ca*5*size_mult); hy = int(cy + sa*5*size_mult)
-        pygame.draw.circle(surface, _ENEMY_ANT_BODY, (hx, hy), int(5*size_mult))  # bigger head
-        # Bright eyes
-        for s in (-1, 1):
-            pygame.draw.circle(surface, _ENEMY_ANT_EYE,
-                               (int(hx + px*1.8*size_mult*s + ca*size_mult),
-                                int(hy + py*1.8*size_mult*s + sa*size_mult)),
-                               max(1, int(size_mult*1.2)))
-        # Gold mandibles — distinctive aggressive look
-        for s in (-1, 1):
-            mx1 = int(hx + px*2*size_mult*s + ca*size_mult)
-            my1 = int(hy + py*2*size_mult*s + sa*size_mult)
-            pygame.draw.line(surface, _ENEMY_ANT_MAND, (mx1, my1),
-                             (int(mx1 + ca*4*size_mult + px*1.5*size_mult*s),
-                              int(my1 + sa*4*size_mult + py*1.5*size_mult*s)),
-                             max(2, int(1.5*size_mult)))
+        # Best graphics: cached sprite (heading in 5 degree steps, 16 leg poses)
+        _ak = int(round(self.angle / 5.0)) % 72
+        _pk = int(round((self.leg_phase % math.tau) * (16 / math.tau))) % 16
+        _spr = _ENEMY_SPRITES.get((_ak, _pk))
+        if _spr is None:
+            _spr = _build_enemy_ant_sprite(_ak * 5.0, _pk * math.tau / 16)
+            _ENEMY_SPRITES[(_ak, _pk)] = _spr
+        surface.blit(_spr, (cx - _ENEMY_SPR_R, cy - _ENEMY_SPR_R))
         # Health bar
         bar_w = 16
         bar_x, bar_y = cx - bar_w//2, cy - 12
@@ -3480,15 +5230,14 @@ class EnemyAnt:
 
 
 class EnemyAnthill:
-    """The enemy colony's base. Spawns EnemyAnts and can be destroyed.
+    """An enemy colony's base. Spawns EnemyAnts until it is destroyed.
 
-    Placed once per game at a random location on the map, well away from
-    the player's starting area. When destroyed the enemy ant spawner stops.
-    """
+    New ones keep appearing as the threat rises, and a player anthill that is
+    lost (while others remain) turns into one. A destroyed anthill stays on the
+    map as a mound (alive = False) that a queen can claim."""
 
     def __init__(self):
-        # Spawn in the opposite quadrant from the player anthill
-        # (or random if no anthill placed yet — caller should pass hint)
+        # Placeholder position: every caller sets pos (and rebuilds _surf) itself
         margin = 200
         self.pos = pygame.Vector2(
             random.randint(MAP_W//2, MAP_W - margin),
@@ -3498,51 +5247,31 @@ class EnemyAnthill:
         self.max_health  = ENEMY_ANTHILL_MAX_HEALTH
         self.alive       = True
         self.spawn_timer = ENEMY_ANTHILL_SPAWN_INTERVAL // 2  # half-interval head-start
-        self.under_attack_timer = 0  # frames since last hit; >0 triggers surge spawning
-        self._surf       = self._build_surface()
+        self.under_attack_timer = 0  # frames left in the 'recently hit' window (used by surge spawning)
+        self._surf       = self._build_surface().convert_alpha()
 
     def _build_surface(self):
-        """Draw a dark reddish mound to visually contrast with the player's hill."""
-        rng = random.Random(int(self.pos.x * 13 + self.pos.y * 7))
-        S = 90; cx = cy = S // 2
-        surf   = pygame.Surface((S, S), pygame.SRCALPHA)
-        shadow = pygame.Surface((S, S), pygame.SRCALPHA)
-        pygame.draw.ellipse(shadow, (0,0,0,50), (cx-34, cy-10, 68, 22))
-        surf.blit(shadow, (0,0))
-        # Reddish dirt layers
-        for rx, ry, col in [
-            (32, 20, ( 80, 20, 10)),
-            (27, 17, (100, 30, 15)),
-            (22, 14, (120, 40, 18)),
-            (16, 10, (140, 50, 20)),
-            (10,  6, (160, 60, 22)),
-            ( 5,  3, (180, 70, 25)),
-        ]:
-            pygame.draw.ellipse(surf, col, (cx-rx, cy-ry, rx*2, ry*2))
-        # Texture dots
-        for _ in range(60):
-            tx = cx + rng.randint(-22, 22); ty = cy + rng.randint(-12, 12)
-            pygame.draw.circle(surf, rng.choice([(75,15,8),(115,38,18),(155,55,20)]),
-                               (tx, ty), rng.randint(1, 3))
-        # Dark entrance
-        pygame.draw.ellipse(surf, (25,  5,  2), (cx-8,  cy-3, 16, 11))
-        pygame.draw.ellipse(surf, ( 8,  1,  0), (cx-5,  cy-2, 11,  8))
+        """Dark reddish mound that contrasts with the player's hill."""
+        surf, self._vis_top = _mound_surface(self.pos.x, self.pos.y, "enemy")
         return surf
 
     def take_damage(self, dmg):
         """Called by player combat ants attacking this anthill."""
         global defeated_anthills_available
         self.health -= dmg
-        self.under_attack_timer = 15 * 60  # 15 seconds of surge spawning
+        self.under_attack_timer = 15 * 60  # 'recently hit' for the next 15 s
         if self.health <= 0 and self.alive:
             self.health = 0
             self.alive  = False
             game_stats["score"] += 500  # bonus for destroying enemy anthill
             defeated_anthills_available += 1  # player can now send a queen here
+            _push_event("Enemy anthill destroyed!", (140, 255, 140))
+            play_sound(sfx_hill_destroyed)
+            game_stats['enemy_hills_destroyed'] = game_stats.get('enemy_hills_destroyed', 0) + 1
 
     def update(self, enemy_ants):
         """Tick the spawn timer; create a new enemy ant when ready.
-        While under attack (hit in past 15s) spawn rate increases 8× (tick=8)."""
+        Being attacked speeds up spawning only if ENEMY_ANTHILL_SURGE_ENABLED."""
         if not self.alive:
             return
         if self.health <= 0:
@@ -3551,23 +5280,26 @@ class EnemyAnthill:
         # Tick the under-attack window
         if self.under_attack_timer > 0:
             self.under_attack_timer -= 1
-        alive_count = sum(1 for a in enemy_ants if a.alive)
-        # Per-difficulty enemy ant cap per colony
-        if   difficulty_speed == 0.8: _ant_cap = 3   # Beginner
-        elif difficulty_speed == 1.8: _ant_cap = 11  # Hard
-        elif difficulty_speed == 2.7: _ant_cap = 15  # Extreme
-        else:                         _ant_cap = ENEMY_ANTHILL_MAX_ANTS  # Normal (8)
-        if alive_count >= _ant_cap:
-            return
-        # Surge: 8× faster spawn rate while under attack; base interval scales with difficulty
+        # Per-difficulty enemy ant cap — disabled by default (ENEMY_ANT_CAP_DEFAULT);
+        # toggle at runtime with the dev command "horde".
+        if enemy_ant_cap_enabled:
+            alive_count = sum(1 for a in enemy_ants if a.alive)
+            if   difficulty_speed == 0.8: _ant_cap = 3   # Beginner
+            elif difficulty_speed == 1.8: _ant_cap = 11  # Hard
+            elif difficulty_speed == 2.7: _ant_cap = 15  # Extreme
+            else:                         _ant_cap = ENEMY_ANTHILL_MAX_ANTS  # Normal (8)
+            if alive_count >= _ant_cap:
+                return
+        # Surge: faster spawn rate while under attack; base interval scales with difficulty
         _base_interval = max(60, int(ENEMY_ANTHILL_SPAWN_INTERVAL / difficulty_speed))
-        tick = 8 if self.under_attack_timer > 0 else 1  # 8× faster spawn rate while under attack
+        tick = ENEMY_ANTHILL_SURGE_MULT if (ENEMY_ANTHILL_SURGE_ENABLED and self.under_attack_timer > 0) else 1
         self.spawn_timer -= tick
         if self.spawn_timer <= 0:
             self.spawn_timer = _base_interval
             enemy_ants.append(EnemyAnt(self.pos.x, self.pos.y, self.pos))
 
     def draw(self, surface):
+        """Draw the living anthill with its health bar, or the greyed-out mound."""
         # Always draw — even when defeated, the mound remains as a landmark
         global _font_anthill_lbl
         cx = int(self.pos.x - cam_x)
@@ -3594,12 +5326,12 @@ class EnemyAnthill:
                         _fah.render("Enemy Hill", True, (255, 100, 80))
                     )
                 _dlbl = _font_anthill_lbl[0]
-                surface.blit(_dlbl, (cx - _dlbl.get_width()//2, cy - S//2 - _dlbl.get_height() - 2))
+                surface.blit(_dlbl, (cx - _dlbl.get_width()//2, cy - self._vis_top - _dlbl.get_height() - 2))
             return
         surface.blit(self._surf, (cx - S//2, cy - S//2))
         # Health bar
         bar_w = 50
-        bx, by = cx - bar_w//2, cy - S//2 - 8
+        bx, by = cx - bar_w//2, cy - self._vis_top - 8
         pygame.draw.rect(surface, (60, 0, 0),    (bx, by, bar_w, 5))
         pygame.draw.rect(surface, (200, 30, 10), (bx, by, int(bar_w * self.health / self.max_health), 5))
         if _font_anthill_lbl is None:
@@ -3613,14 +5345,7 @@ class EnemyAnthill:
 
 SPATIAL_CELL = 80  # pixel size of each spatial grid cell
 
-# Pheromone grid sampler — module-level so it isn't recreated on every ant update()
-def _get_ph(p):
-    """Sample the pheromone grid at world position p (pygame.Vector2).
-    Returns 0.0 if the position is out of bounds."""
-    gx, gy = int(p.x // GRID_SIZE), int(p.y // GRID_SIZE)
-    if 0 <= gx < COLS and 0 <= gy < ROWS:
-        return pheromone_grid[gx][gy]
-    return 0.0
+_SENSE_ANG = math.radians(35)   # angle of the left/right pheromone samples (see Ant.update)
 
 # SpatialGrid divides the play area into SPATIAL_CELL×SPATIAL_CELL pixel buckets.
 # Entities are inserted by position each frame; nearby() returns all objects
@@ -3631,34 +5356,69 @@ class SpatialGrid:
 
     Cell size is SPATIAL_CELL pixels. Objects are inserted each frame
     and queried by nearby() for combat, toxicity, and threat detection."""
-    def __init__(self):
+    _EMPTY = ()
+
+    def __init__(self, precompute=False):
         self._grid = {}
+        # precompute=True: on first query after a rebuild, each object is copied
+        # into every cell of its neighbourhood, so nearby() becomes a single dict
+        # lookup instead of 9-25. Best for grids that are queried far more often
+        # than they hold objects (enemies, food, toxic dead ants).
+        self._precompute = precompute
+        self._nb = {}   # radius -> {cell: [objs in that cell's neighbourhood]}
 
     def clear(self):
+        """Empty the grid."""
         self._grid.clear()
+        self._nb.clear()
 
     def insert(self, obj, x, y):
+        """Add obj at world position (x, y)."""
         key = (int(x) // SPATIAL_CELL, int(y) // SPATIAL_CELL)
         if key in self._grid:
             self._grid[key].append(obj)
         else:
             self._grid[key] = [obj]
+        if self._nb: self._nb.clear()
+
+    def _build_nb(self, radius):
+        """Precompute the nearby() lists of every cell for this radius."""
+        nb = {}
+        offs = [(dx, dy) for dx in range(-radius, radius + 1) for dy in range(-radius, radius + 1)]
+        for (cx, cy), objs in self._grid.items():
+            for dx, dy in offs:
+                k = (cx + dx, cy + dy)
+                lst = nb.get(k)
+                if lst is None: nb[k] = list(objs)
+                else: lst.extend(objs)
+        self._nb[radius] = nb
+        return nb
 
     def nearby(self, x, y, radius=1):
-        """Yield all objects in the (2*radius+1)² neighbourhood of cell (x,y).
+        """Return all objects in the (2*radius+1)² neighbourhood of cell (x,y).
         radius=1 covers a 3×3 block — sufficient for all interaction distances
-        up to SPATIAL_CELL * (radius+1) = 160px."""
+        up to one cell (SPATIAL_CELL = 80 px); each extra step adds 80 px more."""
+        if not self._grid:
+            return SpatialGrid._EMPTY
         cx, cy = int(x) // SPATIAL_CELL, int(y) // SPATIAL_CELL
+        if self._precompute:
+            nb = self._nb.get(radius)
+            if nb is None: nb = self._build_nb(radius)
+            return nb.get((cx, cy), SpatialGrid._EMPTY)
+        get = self._grid.get
+        out = []
         for dx in range(-radius, radius + 1):
             for dy in range(-radius, radius + 1):
-                cell = self._grid.get((cx + dx, cy + dy))
+                cell = get((cx + dx, cy + dy))
                 if cell:
-                    yield from cell
+                    out.extend(cell)
+        return out
 
 # One grid per entity type that participates in proximity queries
 _ant_grid      = SpatialGrid()   # live ants  — queried by beetles
-_enemy_grid    = SpatialGrid()   # live enemies (beetles+cats+lizards) — queried by ants
-_dead_ant_grid = SpatialGrid()   # toxic dead ants — queried by live ants
+_enemy_grid    = SpatialGrid(precompute=True)  # live enemies — queried by ants
+_dead_ant_grid = SpatialGrid(precompute=True)  # toxic dead ants — queried by live ants
+_food_grid     = SpatialGrid(precompute=True)  # food on the map — queried by foragers
 
 # Pre-allocated overlay surfaces — reused every frame to avoid memory allocation.
 _ph_overlay      = pygame.Surface((SCREEN_WIDTH, PLAY_H), pygame.SRCALPHA)
@@ -3668,7 +5428,6 @@ _pause_overlay   = pygame.Surface((SCREEN_WIDTH, PLAY_H), pygame.SRCALPHA)
 _pause_overlay.fill((0, 0, 0, 100))
 
 def draw_dead_ant(surface, da):
-    """Draw a dead ant in a collapsed pose. Colour fades to grey over DEATH_GRACE frames."""
     """Draw a dead ant in collapsed pose. Colour fades to grey over DEATH_GRACE
     frames. Red dot eyes appear at 60% fade. Toxic aura pulses after grace period."""
     cx, cy  = int(da.pos.x - cam_x), int(da.pos.y - cam_y)
@@ -3680,7 +5439,7 @@ def draw_dead_ant(surface, da):
     ca, sa  = math.cos(ar), math.sin(ar)
     px, py  = -sa, ca
     fade    = min(1.0, da.death_timer/DEATH_GRACE)
-    
+
     size_mult = 1.0
     if da.role == "super_major": size_mult = 2.7
     elif da.role == "major_soldier": size_mult = 2.2
@@ -3698,9 +5457,9 @@ def draw_dead_ant(surface, da):
     elif da.role == "fire_ant": size_mult = 1.4
     elif da.role == "poison_ant": size_mult = 1.0
     elif da.role == "scout": size_mult = 1.2
-    
+
     sol = da.role in ("guard", "poison_ant", "fire_ant", "soldier", "major_soldier", "super_major")
-    
+
     if   da.role == "super_major":    raw = (255,160, 20)
     elif da.role == "major_soldier":   raw = (240,100, 10)
     elif da.role == "soldier":         raw = (220, 50, 20)
@@ -3719,7 +5478,7 @@ def draw_dead_ant(surface, da):
     elif da.role == "harvester":     raw = (195,105, 30)
     elif da.role == "scavenger":     raw = (165, 90, 25)
     else:                            raw = ( 85, 85, 85)
-        
+
     bc  = (int(raw[0]+(110-raw[0])*fade), int(raw[1]+(105-raw[1])*fade), int(raw[2]+(100-raw[2])*fade))
     lc  = (max(0,bc[0]-20), max(0,bc[1]-20), max(0,bc[2]-20))
     for j,along in enumerate((-2,1,4)):
@@ -3769,7 +5528,7 @@ def draw_ant_icon(surface, cx, cy, role, scale=1.0):
     elif role == "undertaker":   body_col=( 55,130,115); leg_col=( 30, 85, 75); eye_col=( 80,225,180); size_mult=1.2*scale; sol=False
     elif role == "poison_ant":    body_col=(185, 20,160); leg_col=(130,  8,110); eye_col=(255,180,255); size_mult=1.0*scale; sol=True
     else:                        body_col=( 85, 85, 85); leg_col=( 55, 55, 55); eye_col=(115,115,115); size_mult=1.0*scale; sol=False
-        
+
     for j, along in enumerate((-2,1,4)):
         for side in (-1,1):
             bx=int(cx+ca*along*size_mult+px*2*size_mult*side); by=int(cy+sa*along*size_mult+py*2*size_mult*side)
@@ -3789,30 +5548,70 @@ def draw_ant_icon(surface, cx, cy, role, scale=1.0):
             mx1=int(hx+px*2*size_mult*s+ca*size_mult); my1=int(hy+py*2*size_mult*s+sa*size_mult)
             pygame.draw.line(surface,body_col,(mx1,my1),(int(mx1+ca*3*size_mult+px*size_mult*s), int(my1+sa*3*size_mult+py*size_mult*s)), max(1, int(1*size_mult)))
 
+# Pheromone trails are drawn into a tiny surface with one pixel per grid cell,
+# then scaled up GRID_SIZE times (nearest-neighbour, so each cell is the same
+# solid square as before) and blitted once. Uses numpy when it is installed,
+# otherwise a plain Python loop over the visible cells.
+try:
+    import numpy as _np
+except Exception:
+    _np = None
+_PH_VIS_W = SCREEN_WIDTH // GRID_SIZE + 2
+_PH_VIS_H = PLAY_H // GRID_SIZE + 2
+_ph_small = pygame.Surface((_PH_VIS_W, _PH_VIS_H), pygame.SRCALPHA)
+_ph_big   = pygame.Surface((_PH_VIS_W * GRID_SIZE, _PH_VIS_H * GRID_SIZE), pygame.SRCALPHA)
+_ph_last  = [None, -1]   # [(gx0, gy0, w, h) of the cached overlay, frame it was built]
+
 def draw_pheromones(surface):
-    """Render the pheromone grid as a semi-transparent green overlay (debug/visual aid)."""
-    """Render pheromone trails as a semi-transparent blue-purple overlay.
-    Only grid cells above value 2 are drawn to minimise overdraw."""
-    _ph_overlay.fill((0,0,0,0))
+    """Render pheromone trails (cells above 2) as a translucent blue-purple overlay."""
     _cxi_ph, _cyi_ph = int(cam_x), int(cam_y)
-    # Only draw cells visible in the current viewport
-    gx_min = max(0, _cxi_ph // GRID_SIZE - 1)
-    gx_max = min(COLS, gx_min + SCREEN_WIDTH // GRID_SIZE + 2)
-    gy_min = max(0, _cyi_ph // GRID_SIZE - 1)
-    gy_max = min(ROWS, gy_min + PLAY_H // GRID_SIZE + 2)
-    for gx in range(gx_min, gx_max):
-        col = pheromone_grid[gx]
-        for gy in range(gy_min, gy_max):
-            val = col[gy]
-            if val > 2:
-                v = int(min(255, val*3))
-                a = min(140, v)
-                sx = gx*GRID_SIZE - _cxi_ph
-                sy = gy*GRID_SIZE - _cyi_ph
-                pygame.draw.rect(_ph_overlay,
-                                 (max(0,60-v//4), 0, max(90,170-v//4), a),
-                                 (sx, sy, GRID_SIZE, GRID_SIZE))
-    surface.blit(_ph_overlay,(0,0))
+    gx0 = max(0, _cxi_ph // GRID_SIZE)
+    gy0 = max(0, _cyi_ph // GRID_SIZE)
+    w = min(COLS - gx0, _PH_VIS_W)
+    h = min(ROWS - gy0, _PH_VIS_H)
+    if w <= 0 or h <= 0:
+        return
+    bw, bh = w * GRID_SIZE, h * GRID_SIZE
+    big = _ph_big.subsurface((0, 0, bw, bh))
+    _fc = getattr(pygame, "_frame_counter", 0)
+    # Trails change slowly: rebuild the overlay every other frame (or at once if
+    # the view moved to different cells); in between the cached one is reused.
+    if _ph_last[0] == (gx0, gy0, w, h) and _fc - _ph_last[1] < 2:
+        _ph_blit(surface, big, gx0, gy0, _cxi_ph, _cyi_ph)
+        return
+    _ph_last[0] = (gx0, gy0, w, h); _ph_last[1] = _fc
+    small = _ph_small
+    small.fill((0, 0, 0, 0))
+    if _np is not None:
+        arr = _np.array(pheromone_grid[gx0:gx0 + w])[:, gy0:gy0 + h]
+        v   = _np.minimum(255, arr * 3).astype(_np.int32)          # int(min(255, val*3))
+        on  = arr > 2
+        rgb = pygame.surfarray.pixels3d(small)
+        rgb[:w, :h, 0] = _np.maximum(0, 60 - v // 4)
+        rgb[:w, :h, 1] = 0
+        rgb[:w, :h, 2] = _np.maximum(90, 170 - v // 4)
+        del rgb
+        alp = pygame.surfarray.pixels_alpha(small)
+        alp[:w, :h] = _np.where(on, _np.minimum(140, v) // 2, 0)   # half opacity (visual only)
+        del alp
+    else:
+        _set = small.set_at
+        for gx in range(gx0, gx0 + w):
+            col = pheromone_grid[gx]
+            for gy in range(gy0, gy0 + h):
+                val = col[gy]
+                if val > 2:
+                    v = int(min(255, val*3))
+                    _set((gx - gx0, gy - gy0), (max(0,60-v//4), 0, max(90,170-v//4), min(140, v) // 2))
+    pygame.transform.scale(small.subsurface((0, 0, w, h)), (bw, bh), big)
+    _ph_blit(surface, big, gx0, gy0, _cxi_ph, _cyi_ph)
+
+def _ph_blit(surface, big, gx0, gy0, cxi, cyi):
+    """Blit the scaled trail overlay at its place in the view, never over the toolbar."""
+    _old_clip = surface.get_clip()
+    surface.set_clip(pygame.Rect(0, 0, SCREEN_WIDTH, PLAY_H))   # never over the toolbar
+    surface.blit(big, (gx0 * GRID_SIZE - cxi, gy0 * GRID_SIZE - cyi))
+    surface.set_clip(_old_clip)
 
 _tech_tree_cache_surf = None
 _tech_tree_cache_key  = None  # invalidated when seen_roles or toggles change
@@ -3865,7 +5664,7 @@ def draw_tech_tree(surface):
     if _tech_tree_cache_surf is None or _cache_key != _tech_tree_cache_key:
         _th = SCREEN_HEIGHT - PLAY_H
         if _tech_tree_cache_surf is None:
-            _tech_tree_cache_surf = pygame.Surface((SCREEN_WIDTH, _th), pygame.SRCALPHA)
+            _tech_tree_cache_surf = pygame.Surface((SCREEN_WIDTH, _th), pygame.SRCALPHA).convert_alpha()
         _tech_tree_cache_surf.fill((0, 0, 0, 0))
         _cs = _tech_tree_cache_surf
         _yo = PLAY_H  # y-offset: toolbar starts at PLAY_H
@@ -3901,7 +5700,8 @@ def draw_tech_tree(surface):
 
 
 # ---------------------------------------------------------------------------
-# BALANCE REPORT — snapshots every 30s; printed to terminal on game over
+# BALANCE REPORT (switched off) — the calls to _take_snapshot and
+# _print_balance_report in the main loop are commented out
 # ---------------------------------------------------------------------------
 _balance_snapshots = []
 _snapshot_timer    = 0
@@ -3927,6 +5727,7 @@ _ROLE_ORDER = ["forager","scout","carrier","porter","hauler",
                "undertaker","gravekeeper","necrophorist","poison_ant"]
 
 def _take_snapshot(game_t, food, ants_list, diff_mult, score):
+    """Record food, ants per role, threat and score for the balance report."""
     counts = {}
     for a in ants_list:
         if a.alive:
@@ -3949,142 +5750,122 @@ def _print_balance_report(diff_label, final_score):
     pass
 
 def reset_game():
-    """Reset all mutable game state to starting values.
-    Called on new game and when the player selects Play Again."""
-    """Reset all mutable game state to initial values.
+    """Start over: reset every piece of game state to its starting value.
 
-    Called at game startup and whenever the player clicks New Game.
-    Clears all entities, timers, pheromones, food, evolution state, and
-    balance report data. Sets choosing_difficulty=True so the difficulty
-    screen is shown before play begins.
+    Called at startup, by New Game / Play Again and after accepting a victory.
+    Player settings (sound, music, edge scroll, graphics, pheromone sliders) are
+    kept. Leaves choosing_difficulty = True so the start screen is shown.
     """
-    global ants, dead_ants, dead_enemies, anthills, foods, game_stats, build_mode, FOOD_SOURCES
-    global beetles, beetle_spawn_timer, streams, pheromone_grid
-    global birds, bird_spawn_timer
-    global enemy_anthills, enemy_ants, enemy_colony_timer
-    global leaves, leaf_spawn_timer
-    global aphid_farms, build_mode_aphid_farm
-    global caterpillars, caterpillar_spawn_timer
-    global antlions, antlion_spawn_timer
-    global lizards, lizard_spawn_timer
-    global game_timer, grace_timer, current_max_beetles, current_max_caterpillars, current_max_antlions, current_max_lizards
-    global seen_roles, advancement_toggles, game_over, game_paused, choosing_difficulty, active_pheromone_cells
-    global alive_beetles, alive_caterpillars, alive_antlions, alive_lizards
-    global dev_mode_active, beginner_tips_dismissed
-    global _dev_cmd_buf, _dev_place_hill
-    _dev_cmd_buf = ""
-    _dev_place_hill = False
-    global enemy_ants, enemy_anthills
-    global selected_leaf_cutter, leaf_cutter_mode, selected_leaf, auto_leaf_retrieval
-    global _balance_snapshots, _snapshot_timer, _game_number
-    global cam_x, cam_y
-    global edge_scroll_enabled, enemy_anthill_enabled
-    global rally_point, rally_target_enemy, rally_timer, rally_cooldown
-    edge_scroll_enabled   = False
-    enemy_anthill_enabled = True
-    rally_point          = None
-    rally_target_enemy   = None
-    rally_timer          = 0
-    rally_cooldown       = 0
-    build_mode_rally     = False
-    global forage_point, forage_cooldown, build_mode_forage
-    forage_point     = None
-    forage_cooldown  = 0
-    build_mode_forage = False
-    global forage_used_once
-    forage_used_once = False
-    global _confirm_reset
-    _confirm_reset = False
+    # Map and camera
+    global TERRAIN_SURF, _terrain_draw, _roads_key, _terrain_fresh, cam_x, cam_y
+    global pheromone_grid, FOOD_SOURCES, foods, _food_hotspot
+    # Ants, anthills and everything else on the map
+    global ants, dead_ants, dead_enemies, anthills, queen_ants, defeated_anthills_available
+    global leaves, leaf_spawn_timer, aphid_farms, streams, birds, bird_spawn_timer
+    global beetles, beetle_spawn_timer, alive_beetles, current_max_beetles
+    global caterpillars, caterpillar_spawn_timer, alive_caterpillars, current_max_caterpillars
+    global antlions, antlion_spawn_timer, alive_antlions, current_max_antlions
+    global lizards, lizard_spawn_timer, alive_lizards, current_max_lizards, current_lizard_interval
+    global enemy_ants, enemy_anthills, enemy_colony_timer, enemy_anthill_enabled, enemy_ant_cap_enabled
+    global _enemy_anthill_next_threshold, _first_eh_delay
+    # Progress, timers and victory
+    global game_stats, game_timer, grace_timer, _grace_total, game_over, game_paused, game_won
+    global choosing_difficulty, seen_roles, advancement_toggles, _summary, _confirm_reset
+    global _territory_hold, _territory_contested
+    global _victory_prompt, _victory_declined, _victory_btns, _victory_preview, _victory_at_frames
+    # Orders, placement modes and selections
+    global build_mode, build_mode_rally, build_mode_forage, build_mode_queen, build_mode_aphid_farm
+    global rally_cooldown, rally_charges, forage_point, forage_cooldown, forage_timer, forage_used_once
+    global auto_buy_forager, auto_buy_guard, _auto_buy_timer, _auto_buy_sound_timer
+    global selected_leaf_cutter, selected_leaf, auto_leaf_retrieval, _tab_hill_idx
     global colony_names, colony_naming_mode, _naming_anthill
-    colony_names = {}
-    colony_naming_mode = False
-    _naming_anthill = None
-    global queen_ants, defeated_anthills_available
-    queen_ants = []
-    defeated_anthills_available = 0
+    # Notices, tips, developer mode, balance report and music
+    global _lowfps_frames, _lowfps_showing, _lowfps_btns, _lowfps_offers
+    global _tip_shown_at, _last_tip_dismissed_at
+    global dev_mode_active, _dev_cmd_buf, _dev_place_hill, _dev_queen_mode
+    global _balance_snapshots, _snapshot_timer, _game_number
+    global _music_queue, _music_q_idx, _bird_override
+
+    # --- Map and camera ---
+    if not _terrain_fresh:   # every game gets its own look: new grass noise and sandy patches
+        TERRAIN_SURF = build_terrain(MAP_W, MAP_H + 150, seed=random.randrange(1 << 30)).convert()
+        _terrain_draw = TERRAIN_SURF
+        _roads_key = None
+        _terrain_fresh = True
     cam_x = cam_y = 0.0
-    _balance_snapshots = []
-    _snapshot_timer    = 0
-    _game_number      += 1
-    
     pheromone_grid = [[0.0]*ROWS for _ in range(COLS)]
     active_pheromone_cells.clear()
-    game_stats  = {'food':5,'ants_killed':0,'beetles_killed':0,'score':0,'leaves':0}
-    ants        = []
-    dead_ants   = []
-    dead_enemies= []
-    anthills    = []
-    
-    FOOD_SOURCES = [pygame.Vector2(random.randint(50, MAP_W-50), random.randint(50, MAP_H-50)) for _ in range(10)]  # +30% food piles
-    
-    foods = []
-    for _ in range(MAX_FOOD_COUNT):
-        if random.random() < 0.75: foods.append(Food(random.choice(FOOD_SOURCES)))
-        else:
-            random_pos = pygame.Vector2(random.randint(20, MAP_W-20), random.randint(20, MAP_H-20))
-            foods.append(Food(random_pos))
-            
-    build_mode  = False
-    game_over   = False
-    game_paused = False
-    enemy_anthills     = []
-    enemy_ants         = []
-    enemy_colony_timer = ENEMY_ANTHILL_SPAWN_DELAY
-    global _enemy_anthill_timer_started
-    _enemy_anthill_timer_started = False
-    global _enemy_anthill_next_threshold
+    FOOD_SOURCES, foods = _generate_fair_food()
+    _food_hotspot = None          # recomputed from the new game's food on first draw
+
+    # --- Ants, anthills and everything else on the map ---
+    ants = []; dead_ants = []; dead_enemies = []
+    anthills = []; queen_ants = []; defeated_anthills_available = 0
+    leaves = []; leaf_spawn_timer = LEAF_SPAWN_INTERVAL // 2
+    aphid_farms = []; streams = []
+    birds = []; bird_spawn_timer = BIRD_SPAWN_INTERVAL
+    beetles = []; beetle_spawn_timer = BEETLE_SPAWN_INTERVAL // 2
+    caterpillars = []; caterpillar_spawn_timer = CATERPILLAR_SPAWN_INTERVAL
+    antlions = []; antlion_spawn_timer = ANTLION_SPAWN_INTERVAL
+    lizards = []; lizard_spawn_timer = LIZARD_SPAWN_INTERVAL
+    # Running alive counters: +1 on spawn, -1 on death (saves recounting every frame)
+    alive_beetles = alive_caterpillars = alive_antlions = alive_lizards = 0
+    current_max_beetles = current_max_caterpillars = current_max_antlions = current_max_lizards = 0
+    current_lizard_interval = 0
+    enemy_ants = []; enemy_anthills = []
+    enemy_colony_timer = 1        # 0 = place an enemy anthill now (set by the main loop)
+    enemy_anthill_enabled = True
+    enemy_ant_cap_enabled = ENEMY_ANT_CAP_DEFAULT
     _enemy_anthill_next_threshold = 4.0
-    dev_mode_active = False
-    beginner_tips_dismissed.clear()
-    global _tip_paused_by, _tip_shown_at, _last_tip_dismissed_at
-    global _forager_tip_food_start, _forager_tip_timer, _forager_tip_deliveries
-    _tip_paused_by         = None
-    _tip_shown_at          = {}
-    _last_tip_dismissed_at = -99999
-    _forager_tip_food_start = 0
-    _forager_tip_timer      = 0
-    _forager_tip_deliveries = 0
-    selected_leaf_cutter = None
-    leaf_cutter_mode     = None
-    selected_leaf        = None
-    auto_leaf_retrieval  = True
-    
-    seen_roles = set()   # starts empty; "forager" added on first forager spawn, "guard" on first soldier spawn
-    advancement_toggles = {
+    _first_eh_delay = FIRST_ENEMY_ANTHILL_DELAY
+
+    # --- Progress, timers and victory ---
+    game_stats = {'food':5,'ants_killed':0,'beetles_killed':0,'score':0,'leaves':0,
+                  'food_gathered':0,'enemies_killed':0,'enemy_hills_destroyed':0,
+                  'anthills_captured':0,'peak_ants':0,'play_frames':0,'peak_territory':0.0}
+    game_timer = 0
+    grace_timer = GRACE_FRAMES    # grace period before enemies spawn
+    _grace_total = 0
+    game_over = game_paused = game_won = False
+    choosing_difficulty = True    # show the start screen before play begins
+    seen_roles = set()            # roles the colony has had so far; unlocks tree nodes and tips
+    advancement_toggles = {       # which roles ants may advance into
         "scout": True, "carrier": True, "porter": True, "hauler": True, "scavenger": True, "harvester": True, "leaf_cutter": True, "aphid_farmer": True,
         "fire_ant": True, "soldier": True, "major_soldier": True, "super_major": True, "undertaker": True, "gravekeeper": True,
         "necrophorist": True, "poison_ant": True,
     }
-    
-    game_timer  = 0
-    grace_timer = 1800  # 30-second grace period before enemies spawn
-    
-    current_max_beetles = 0
-    current_max_caterpillars = 0
-    current_max_antlions = 0
-    current_max_lizards = 0
-    current_lizard_interval = 0
-    # Running alive-entity counters — incremented on spawn, decremented on death
-    # avoids sum(1 for x in list if x.alive) scans in the spawn logic every frame
-    
-    beetles = []; beetle_spawn_timer = BEETLE_SPAWN_INTERVAL//2
-    caterpillars = []; caterpillar_spawn_timer = CATERPILLAR_SPAWN_INTERVAL
-    antlions = []; antlion_spawn_timer = ANTLION_SPAWN_INTERVAL
-    lizards = []; lizard_spawn_timer = LIZARD_SPAWN_INTERVAL
-    alive_beetles = 0; alive_caterpillars = 0; alive_antlions = 0; alive_lizards = 0
-    birds = []; bird_spawn_timer = BIRD_SPAWN_INTERVAL
-    enemy_ants = []; enemy_anthills = []
-    streams = []
-    leaves = []; leaf_spawn_timer = LEAF_SPAWN_INTERVAL // 2
-    aphid_farms = []; build_mode_aphid_farm = False
-    choosing_difficulty = True   # show difficulty screen before play begins
-    # Return to base track when returning to launch screen
-    global _music_queue, _music_q_idx
+    _summary = None; _confirm_reset = False
+    _territory_hold = 0; _territory_contested = False
+    _victory_prompt = _victory_declined = False
+    _victory_btns = _victory_preview = _victory_at_frames = None
+
+    # --- Orders, placement modes and selections ---
+    build_mode = build_mode_rally = build_mode_forage = build_mode_queen = build_mode_aphid_farm = False
+    rallies.clear()
+    rally_cooldown = 0; rally_charges = RALLY_MAX_CHARGES
+    forage_point = None; forage_cooldown = 0; forage_timer = 0; forage_used_once = False
+    auto_buy_forager = auto_buy_guard = False
+    _auto_buy_timer = _auto_buy_sound_timer = 0
+    selected_leaf_cutter = None; selected_leaf = None; auto_leaf_retrieval = True
+    _tab_hill_idx = -1
+    colony_names = {}; colony_naming_mode = False; _naming_anthill = None
+
+    # --- Notices, tips, developer mode and balance report ---
+    _events.clear(); _alert_arrow_rects.clear()
+    _lowfps_frames = 0; _lowfps_showing = False; _lowfps_btns = None; _lowfps_offers = 0
+    beginner_tips_dismissed.clear()
+    _tip_shown_at = {}; _last_tip_dismissed_at = -99999
+    dev_mode_active = False; _dev_cmd_buf = ""; _dev_place_hill = False; _dev_queen_mode = False
+    _balance_snapshots = []; _snapshot_timer = 0; _game_number += 1
+
+    # --- Back to the base music track (also ends a bird's track) ---
+    _bird_override = False
     _music_queue = [TRACK_BASE]; _music_q_idx = 0
     try:
         if music_enabled: _load_track(TRACK_BASE)
     except Exception: pass
 
+# Module-level defaults for state that reset_game() and the main loop use
 FOOD_SOURCES = []
 leaves = []
 leaf_spawn_timer = LEAF_SPAWN_INTERVAL // 2
@@ -4106,7 +5887,10 @@ choosing_difficulty = True       # starts True; set False once player picks
 fast_graphics       = False      # True = minimal drawing for large unit counts
 dev_mode_screen     = False      # True = showing developer parameter input screen
 _dev_cmd_buf        = ""         # accumulated keystrokes for dev mode commands
+_dev_cmd_msg        = ""         # feedback shown in the dev prompt after a command
+_dev_cmd_msg_until  = 0          # pygame ticks (ms) until the feedback message hides
 _dev_place_hill     = False      # True while waiting for player to click map to place enemy anthill
+_dev_queen_mode     = False      # dev "queen": next click on an enemy anthill sends a free queen
 dev_fields          = ["50000", "5", "2", "1000"]  # [food, threat_level, difficulty_index, leaves]
 dev_active_field    = 0          # which field is currently focused
 dev_mode_active     = False      # True while playing a developer-launched session
@@ -4114,19 +5898,63 @@ dev_type_buffer          = ""         # accumulates keypresses on difficulty scr
 show_about               = False      # True = showing About/README overlay on launch screen
 about_scroll             = 0          # scroll offset for about overlay
 selected_leaf_cutter     = None   # the ant currently selected for leaf-cutting commands
-leaf_cutter_mode         = None   # "pick_leaf" | "place_leaf" — what next click does
 _dev_last_click          = {}     # {role: time_ms} for double-click detection in dev mode
 selected_leaf            = None   # Leaf object the player has clicked to assign to a leaf-cutter
 auto_leaf_retrieval      = True   # when True, leaf-cutters/aphid-farmers auto-deliver leaves to anthill
 beginner_tips_dismissed = set()  # IDs of tips the player has dismissed
-_tip_paused_by         = None  # unused now but kept for compat
-_tip_shown_at          = {}    # {tip_id: game_timer_value} when tip first appeared
-_TIP_MIN_GAP           = 5 * 60
+_tip_shown_at          = {}    # {tip_id: ms} when the tip first appeared
 _last_tip_dismissed_at  = -99999  # ms timestamp; large negative so gap is elapsed at start
 _TIP_AFTER_DISMISS_MS   = 3000    # 3 second gap before next tip (ms)
-_forager_tip_food_start = 0   # game_stats[food] when forager_intro tip began
-_forager_tip_timer      = 0   # frames since forager_intro tip appeared
-_forager_tip_deliveries = 0   # food deliveries made since forager_intro began
+# Settings remembered between sessions (sound, music, edge scroll, graphics mode,
+# full screen and the pheromone sliders)
+SETTINGS_PATH = os.path.join(os.path.expanduser("~"), ".belligerant_settings.json")
+
+def _settings_snapshot():
+    """Current values of the settings that are remembered between sessions."""
+    return {"sound": bool(sound_enabled), "music": bool(music_enabled),
+            "edge_scroll": bool(edge_scroll_enabled), "fast_graphics": bool(fast_graphics),
+            "fullscreen": bool(is_fullscreen),
+            "scent": round(float(pheromone_influence), 4),
+            "deposit": round(float(deposit_strength), 4),
+            "evap": round(float(evap_rate), 6)}
+
+def _save_settings(snap):
+    """Write a settings snapshot to SETTINGS_PATH."""
+    try:
+        with open(SETTINGS_PATH, "w") as fh:
+            json.dump(snap, fh)
+    except Exception:
+        pass
+
+def _load_settings():
+    """Apply saved settings, if any. Bad or missing values keep the defaults."""
+    global sound_enabled, music_enabled, edge_scroll_enabled, fast_graphics
+    global pheromone_influence, deposit_strength, evap_rate
+    try:
+        with open(SETTINGS_PATH) as fh:
+            d = json.load(fh)
+    except Exception:
+        return {}
+    if not isinstance(d, dict):
+        return {}
+    def _b(k, cur): return d[k] if isinstance(d.get(k), bool) else cur
+    def _f(k, cur, lo, hi):
+        """Saved number for k limited to lo..hi, or cur if missing or invalid."""
+        v = d.get(k)
+        return max(lo, min(hi, float(v))) if isinstance(v, (int, float)) and not isinstance(v, bool) else cur
+    sound_enabled       = _b("sound", sound_enabled)
+    music_enabled       = _b("music", music_enabled)
+    edge_scroll_enabled = _b("edge_scroll", edge_scroll_enabled)
+    fast_graphics       = _b("fast_graphics", fast_graphics)
+    pheromone_influence = _f("scent", pheromone_influence, 0.0, SCENT_MAX)
+    deposit_strength    = _f("deposit", deposit_strength, 0.0, DEPOSIT_MAX)
+    evap_rate           = _f("evap", evap_rate, _evap_from_slider(0.0), _evap_from_slider(1.0))
+    return d
+
+_saved_settings = _load_settings()   # before reset_game() so saved Music: Off never starts a track
+if not music_enabled:
+    try: pygame.mixer.music.stop()
+    except Exception: pass
 reset_game()
 
 toolbar_rect  = pygame.Rect(0, toolbar_y, SCREEN_WIDTH, 150)
@@ -4138,6 +5966,8 @@ _DEV_FIELD_RECTS = [
     pygame.Rect(SCREEN_WIDTH//2 - 100, 483, 200, 58),
 ]
 hill_btn      = pygame.Rect(10,  toolbar_y + 55, 60,  35)
+PLAY_AGAIN_RECT = pygame.Rect(SCREEN_WIDTH//2 - 140, PLAY_H//2 + 170, 280, 60)
+RECORDS_PATH  = os.path.join(os.path.expanduser("~"), ".belligerant_records.json")  # best runs
 aphid_farm_btn   = pygame.Rect(75,  toolbar_y + 97, 75, 35)
 auto_leaf_btn    = pygame.Rect(157, toolbar_y + 97, 78, 35)
 forager_btn   = pygame.Rect(75,  toolbar_y + 55, 75,  35)
@@ -4181,17 +6011,17 @@ _DISPLAY_NAMES = {
     "leaf_cutter":   f"Leaf-Cutter — picks up leaves; leads to Aphid Farmer.  ({ADVANCE_COST_LEAF_CUTTER} food)",
     "aphid_farmer":  f"Aphid Farmer — tends the aphid farm for passive income.  ({ADVANCE_COST_APHID_FARMER} food)",
     "guard":         "Guard — fights enemies.  (base unit)",
-    "fire_ant":      f"Fire Ant — stronger fighter with health regen.  ({ADVANCE_COST_GUARD} food)",
+    "fire_ant":      f"Fire Ant — tougher, harder-hitting fighter.  ({ADVANCE_COST_GUARD} food)",
     "soldier":       f"Soldier — heavy fighter, high health.  ({ADVANCE_COST_SOLDIER} food)",
     "major_soldier": f"Major Soldier — advanced fighter, very high health.  ({ADVANCE_COST_MAJOR_SOLDIER} food)",
     "super_major":   f"Super Major — the colony's mightiest warrior.  ({ADVANCE_COST_SUPER_MAJOR} food)",
     "undertaker":    f"Undertaker — removes dead ant bodies; immune to toxin.  ({ADVANCE_COST_UNDERTAKER} food)",
     "gravekeeper":   f"Gravekeeper — faster undertaker.  ({ADVANCE_COST_GRAVEKEEPER} food)",
     "necrophorist":  f"Necrophorist — elite corpse removal, fastest undertaker.  ({ADVANCE_COST_NECROPHORIST} food)",
-    "poison_ant":    f"Poison Ant — releases venom burst on death.  ({ADVANCE_COST_POISON_ANT} food)",
+    "poison_ant":    f"Poison Ant — attacks twice as fast; big venom burst on death.  ({ADVANCE_COST_POISON_ANT} food)",
 }
 
-def _get_active_tips(diff_speed, anthills, ants, dead_enemies,
+def _get_active_tips(anthills, ants, dead_enemies,
                      seen_roles, alive_beetles, alive_caterpillars,
                      alive_lizards, game_timer, game_stats):
     """Return ordered list of (tip_id, lines) for tips that are eligible to show.
@@ -4209,6 +6039,7 @@ def _get_active_tips(diff_speed, anthills, ants, dead_enemies,
     # Helper: add a tip; return True if it was added (used to choose the
     # "waiting" tip when nothing else qualifies for a stage).
     def add(tip_id, lines):
+        """Add a tip to the list."""
         tips.append((tip_id, lines)); return True
 
     # ── STAGE 0: no anthill yet ──────────────────────────────────────────────
@@ -4216,8 +6047,9 @@ def _get_active_tips(diff_speed, anthills, ants, dead_enemies,
         add("place_hill", [
             "Click Hill, then click the map near",
             "a food cluster to place your nest.",
+            "The glowing patch on the minimap",
+            "marks the richest food area.",
             "Scroll: arrow keys or drag the minimap.",
-            "Enable Edge Scroll in Settings.",
         ])
         return tips
 
@@ -4259,26 +6091,51 @@ def _get_active_tips(diff_speed, anthills, ants, dead_enemies,
             f"Forager ({FORAGER_COST} food): collects food.",
             f"Guard ({GUARD_COST} food): fights enemies.",
             "Click the buttons or press F / G.",
+            "Shift-click a button to auto-buy.",
         ])
     if "recruit_hint" not in D:
         return tips
 
     # ── STAGE 4: forage_hint ──────────────────────────────────────────────────
     add("forage_hint", [
-        "Use the Forage button (above",
-        "Forager) to send half your",
-        "foragers to any spot on the map.",
-        "Great for reaching distant food!",
+        "Forage (above Forager), then click",
+        "the map: half your foragers head",
+        "there for 30 s, and nearby foragers",
+        "keep joining. Click the small x on",
+        "the green marker to cancel it.",
     ])
     if "forage_hint" not in D:
+        return tips
+
+    # ── STAGE 4b: grace period / threat warnings ─────────────────────────────
+    add("grace_intro", [
+        "The GRACE PERIOD bar (top left)",
+        "fills before enemies start coming.",
+        "Later, an INCOMING bar warns you",
+        "before a new enemy anthill or a",
+        "lizard arrives. P pauses the game.",
+    ])
+    if "grace_intro" not in D:
+        return tips
+
+    # ── STAGE 4c: how to win (required) ───────────────────────────────────────
+    add("win_condition", [
+        "HOW TO WIN: claim territory.",
+        f"Hold {TERRITORY_WIN_FRAC*100:.0f}% of the map for {TERRITORY_HOLD_FRAMES // 60} s",
+        "(Territory % is in the top bar).",
+        "Destroy enemy anthills, send Queens",
+        "to found new nests on the ruins, and",
+        "highways between nests claim land.",
+    ])
+    if "win_condition" not in D:
         return tips
 
     # ── STAGE 5: recruit_guards (optional — skip if player already has guards) ─
     if "guard" not in seen_roles:
         add("recruit_guards", [
             "Guards protect your colony from",
-            "beetles and caterpillars.",
-            f"Recruit one with G or the Guard",
+            "beetles, caterpillars and enemy ants.",
+            "Recruit one with G or the Guard",
             f"button ({GUARD_COST} food each).",
         ])
         if "recruit_guards" not in D:
@@ -4302,10 +6159,13 @@ def _get_active_tips(diff_speed, anthills, ants, dead_enemies,
     # ── STAGE 7: rally_explain (optional — skip until player has guards) ──────
     if n_guards >= 1:
         add("rally_explain", [
-            "Use the Rally button (above",
-            "Guard) to direct half your guards",
-            "to any location temporarily.",
-            "Use it to focus an attack!",
+            "Rally (above Guard), then click:",
+            " map = gather guards there (30 s)",
+            " enemy = hunt it until it dies",
+            " enemy anthill = siege it",
+            " your anthill = defend it",
+            "Click the small x on a marker to",
+            "cancel it.",
         ])
         if "rally_explain" not in D:
             return tips
@@ -4318,7 +6178,7 @@ def _get_active_tips(diff_speed, anthills, ants, dead_enemies,
         tips.append(("beetle_no_guard", [
             "Warning: a Beetle is on the map",
             "and you have no Guards yet.",
-            "Recruit one now (6 food)!"
+            f"Recruit one now ({GUARD_COST} food)!"
         ]))
 
     # Advance forager hint (enough food, no scout yet)
@@ -4352,10 +6212,10 @@ def _get_active_tips(diff_speed, anthills, ants, dead_enemies,
     if alive_lizards >= 1:
         tips.append(("lizard_warning", [
             "Warning: a Lizard has appeared!",
-            "Send many Guards to fight it.",
-            "Poison Ants are deadly against it",
-            "-- their death burst does massive",
-            "damage in a burst around them."
+            "It eats ants, beetles and enemy ants.",
+            "Rally on it (click it) to hunt it",
+            "with many Guards. Poison Ants are",
+            "deadly: their death burst is huge."
         ]))
 
     # Scavenger hint (dead enemies on field)
@@ -4387,10 +6247,11 @@ def _get_active_tips(diff_speed, anthills, ants, dead_enemies,
     # Poison Ant explanation
     if "guard" in seen_roles and "poison_ant" not in seen_roles:
         tips.append(("poison_ant_explain", [
-            "Tip: Poison Ants are a weak fighter",
-            "but release venom when killed,",
-            "poisoning nearby enemies.",
-            "Deadly against large predators!"
+            "Tip: Poison Ants attack quickly and",
+            "release a big venom burst when",
+            "killed, hurting every enemy nearby,",
+            "even enemy anthills. Deadly against",
+            "large predators!"
         ]))
 
     # Leaves — only after the early game tips are done
@@ -4416,8 +6277,9 @@ def _get_active_tips(diff_speed, anthills, ants, dead_enemies,
         tips.append(("leaf_cutter_explain", [
             "Tip: click a leaf to send a",
             "Leaf-Cutter to fetch it. Then click",
-            "the ant to place the leaf elsewhere",
-            "or deliver it to the anthill."
+            "the ant to place the leaf elsewhere.",
+            "Turn on Bring Leaves Home to have",
+            "fetched leaves carried to the nest."
         ]))
 
     # Aphid farm
@@ -4426,10 +6288,11 @@ def _get_active_tips(diff_speed, anthills, ants, dead_enemies,
             not aphid_farms):
         tips.append(("aphid_farm_explain", [
             "Tip: you have an Aphid Farmer!",
-            "Place an Aphid Farm (costs 500",
-            "food + 4 leaves) using the button",
-            "below Forager. It produces food",
-            "while your Aphid Farmer is alive."
+            f"Place an Aphid Farm ({APHID_FARM_FOOD_COST} food +",
+            f"{APHID_FARM_LEAF_COST} leaves) with the button below",
+            "Forager, in clear ground away from",
+            "anthills and other farms. It makes",
+            "food while an Aphid Farmer tends it."
         ]))
 
     # Anthill health explanation — shown when enemy anthill is enabled and ants arrive
@@ -4445,35 +6308,41 @@ def _get_active_tips(diff_speed, anthills, ants, dead_enemies,
     if enemy_anthill_enabled and len(enemy_ants) > 0:
         tips.append(("enemy_ants_warning", [
             "Enemy ants are attacking!",
-            "They target your ants and anthill.",
-            "Send Guards to intercept them,",
-            "or Rally your guards to fight back.",
+            "They are tough: one Guard alone",
+            "loses. A Guard that fights one calls",
+            "nearby Guards to swarm it, so keep",
+            "your Guards together.",
         ]))
 
     # Enemy anthill hint — shown when the anthill exists on the map
     if enemy_anthill_enabled and enemy_anthills:
         tips.append(("enemy_anthill_hint", [
             "An enemy anthill is on the map!",
-            "Attack it to stop enemy ant spawns.",
-            "Use Rally to send guards there.",
+            "Destroy it to stop its enemy ants:",
+            "Rally, then click it to lay siege.",
+            "Guards keep joining until it falls;",
+            "the SIEGE panel (top left) shows",
+            "its health.",
         ]))
 
     # Enemy anthill rally hint — only show once
     if enemy_anthill_enabled and n_guards >= 2 and "rally_hint" not in D:
         tips.append(("rally_hint", [
-            "Tip: use the Rally button (above",
-            "Guard) to send ~half your guards",
-            "to a target area for 15 seconds.",
-            "The rest stay to defend the nest.",
+            "Tip: Rally charges stack up to 3.",
+            "The Rally button gets bluer the",
+            "more charges are ready; each one",
+            "refills in 30 s. Up to 3 rallies",
+            "can be active at once.",
         ]))
 
     # Queen ant tip — show when a defeated anthill is available
     if enemy_anthill_enabled and defeated_anthills_available > 0:
         tips.append(("queen_available", [
             "An enemy anthill is defeated!",
-            "Spend 2000 food on the Queen",
-            "button to send a queen there.",
-            "She will found a second nest!",
+            f"Click Queen ({QUEEN_COST} food), then click",
+            "the defeated mound. She walks (and",
+            "rides your highways) there and",
+            "founds a new nest. Guard her!",
         ]))
 
     # Anthill conversion warning — shown when anthill health is critical
@@ -4483,17 +6352,28 @@ def _get_active_tips(diff_speed, anthills, ants, dead_enemies,
         tips.append(("anthill_critical", [
             "Warning: your anthill is critical!",
             "If it falls and you have no other",
-            "anthill, the game ends.",
-            "Rally Guards to defend it NOW!",
+            "anthill, the game ends. Rally, then",
+            "click your anthill to defend it NOW!",
         ]))
 
     # Second anthill tip — shown once the player has 2+ anthills
     if len(anthills) >= 2:
         tips.append(("second_anthill", [
             "You have a second anthill!",
-            "New ants spawn from any nest.",
-            "Ants navigate to their nearest",
-            "anthill automatically.",
+            "Highways now link your nests; ants",
+            f"move {ROAD_SPEED_MULT:g}x faster on them and use",
+            "them when it saves time.",
+            "Press Tab to jump between nests.",
+        ]))
+
+    # Territory and the win condition — once there are 3+ anthills
+    if len(anthills) >= 3:
+        tips.append(("territory_intro", [
+            "Your territory now covers the land",
+            "between your nests (see the minimap).",
+            f"Reach {TERRITORY_WIN_FRAC*100:.0f}% and hold it for {TERRITORY_HOLD_FRAMES // 60} s to",
+            "win. Each enemy anthill inside it",
+            "cuts a hole until you destroy it.",
         ]))
 
     # Anthill health bar tip — shown when a player anthill takes damage
@@ -4501,8 +6381,11 @@ def _get_active_tips(diff_speed, anthills, ants, dead_enemies,
         tips.append(("anthill_under_attack", [
             "Your anthill is under attack!",
             "If it reaches zero health it",
-            "becomes an enemy anthill!",
-            "Send Guards to defend it now.",
+            "becomes an enemy anthill! Nearby",
+            "Guards rush to help; Rally on the",
+            "anthill to pull in more. If it is",
+            "off screen, click the red arrow at",
+            "the screen edge to jump there.",
         ]))
 
     # Undertaker upgrade tip — shown when bodies are piling up
@@ -4521,7 +6404,7 @@ def _get_active_tips(diff_speed, anthills, ants, dead_enemies,
             "Tip: junco birds visit late in",
             "the game. They eat dead ants and",
             "dead beetles — keeping the field",
-            "clean. All ants and enemies flee",
+            "clean. Ants and most enemies flee",
             "from them. They leave on their own."
         ]))
 
@@ -4539,48 +6422,69 @@ def _get_active_tips(diff_speed, anthills, ants, dead_enemies,
 # Each frame: events -> difficulty scaling -> enemy spawning -> entity updates
 # -> pheromone evaporation -> drawing -> UI
 # ===========================================================================
+if _saved_settings.get("fullscreen") is True and not is_fullscreen:
+    _toggle_fullscreen()
+_settings_last  = _settings_snapshot()
+_settings_check = 0
+PERF_DIAGNOSTICS = False   # True = print FPS and object counts to the terminal every 5 s
+_perf_since_ms  = None     # start of the current measuring period
+_perf_frames    = 0        # frames drawn in it
+
+
 while True:
     # Frame counter — increments every iteration regardless of game state
     if not hasattr(pygame, '_frame_counter'):
         pygame._frame_counter = 0
     pygame._frame_counter += 1
+    if not choosing_difficulty:
+        _terrain_fresh = False     # this map is in use: the next New Game builds a new one
+    # Save settings once a second if any of them changed
+    _settings_check += 1
+    if _settings_check >= 60:
+        _settings_check = 0
+        _snap_now = _settings_snapshot()
+        if _snap_now != _settings_last:
+            _save_settings(_snap_now); _settings_last = _snap_now
     # ── Role presence cache — computed ONCE per frame ──────────────────
     # All per-frame any()/sum() scans over ants replaced with these flags.
     _alive_ants       = [a for a in ants if a.alive]
     _FORAGER_ROLES_F      = frozenset(("forager","scout","carrier","porter","hauler","harvester","scavenger"))
     _GUARD_ROLES_F    = frozenset(("guard","fire_ant","soldier","major_soldier","super_major","poison_ant"))
     _UNDERTAKER_ROLES_F   = frozenset(("undertaker","gravekeeper","necrophorist"))
-    _frame_has_forager    = any(a.role in _FORAGER_ROLES_F for a in _alive_ants)
-    _frame_has_guard      = any(a.role in _GUARD_ROLES_F   for a in _alive_ants)
-    _frame_has_lc     = any(a.role in ("leaf_cutter","aphid_farmer") for a in _alive_ants)
-    _frame_has_af     = any(a.role == "aphid_farmer"   for a in _alive_ants)
-    _frame_n_guards       = sum(1 for a in _alive_ants if a.role in _GUARD_ROLES_F)
-    _frame_forage_active  = any(getattr(a, "_forage_target", None) is not None for a in _alive_ants)
+    _role_counts = {}
+    _frame_forage_active = False
+    for _ra in _alive_ants:
+        _role_counts[_ra.role] = _role_counts.get(_ra.role, 0) + 1
+        if _ra._forage_target is not None: _frame_forage_active = True
+    _frame_has_forager    = any(r in _FORAGER_ROLES_F for r in _role_counts)
+    _frame_n_guards       = sum(n for r, n in _role_counts.items() if r in _GUARD_ROLES_F)
+    _frame_has_guard      = _frame_n_guards > 0
+    _frame_has_lc     = "leaf_cutter" in _role_counts or "aphid_farmer" in _role_counts
+    _frame_has_af     = "aphid_farmer" in _role_counts
     # ────────────────────────────────────────────────────────────────────
     for event in pygame.event.get():
-        if event.type == pygame.QUIT: pygame.quit(); exit()
-        # Press P to toggle pause
-        # Music toggle: M key, F8 (Mac play/pause), AirPods media button,
-        # or any SDL2 audio key (covers headphone inline remote and keyboard media keys).
-        # On Mac, F8 alone sends SDL_SCANCODE_MEDIA_PLAY_PAUSE (scancode 228 / 0xE4).
-        # We check both event.key and event.scancode to catch all Mac/SDL2 configurations.
-        _MUSIC_KEYS = {pygame.K_m, pygame.K_F8,
-                       getattr(pygame, "K_AUDIOPLAY",  1073742093),
-                       getattr(pygame, "K_AUDIOMUTE",  1073742086),
-                       getattr(pygame, "K_AUDIOPREV",  1073742091),
-                       getattr(pygame, "K_AUDIONEXT",  1073742092),
-                       1073741892,   # SDL_SCANCODE_MEDIA_PLAY_PAUSE keycode variant
-                       1073742085,   # SDL_SCANCODE_MEDIA_STOP
-                       }
-        _MUSIC_SCANCODES = {
-            228,   # SDL_SCANCODE_MEDIA_PLAY_PAUSE  — Mac F8 without Fn
-            229,   # SDL_SCANCODE_MEDIA_STOP
-            232,   # SDL_SCANCODE_AUDIOMUTE
-            233,   # SDL_SCANCODE_AUDIOVOLDOWN (ignore vol but catch just in case)
-        }
-        _is_music_key = (event.type in (pygame.KEYDOWN, pygame.KEYUP) and
-                         (event.key in _MUSIC_KEYS or
-                          getattr(event, 'scancode', -1) in _MUSIC_SCANCODES))
+        if event.type == pygame.QUIT: _save_settings(_settings_snapshot()); pygame.quit(); exit()
+        if event.type in (pygame.VIDEORESIZE, getattr(pygame, "WINDOWSIZECHANGED", -1)):
+            _sync_fullscreen_flag()
+        # Full screen: Cmd+Ctrl+F (Mac standard), F11, or Option/Alt+Enter; Esc leaves it
+        if event.type == pygame.KEYDOWN:
+            _fmods = pygame.key.get_mods()
+            if (event.key == pygame.K_F11 or
+                    (event.key == pygame.K_f and (_fmods & pygame.KMOD_META) and (_fmods & pygame.KMOD_CTRL)) or
+                    (event.key in (pygame.K_RETURN, pygame.K_KP_ENTER) and (_fmods & pygame.KMOD_ALT))):
+                _toggle_fullscreen()
+                continue
+            if (event.key == pygame.K_ESCAPE and not choosing_difficulty and not dev_mode_screen
+                    and not show_about and not colony_naming_mode and not game_over
+                    and _cancel_orders(include_rallies=False)):
+                continue   # Esc cancels a placement mode only (rallies are cancelled with their x badge)
+            if (event.key == pygame.K_ESCAPE and is_fullscreen and not show_about
+                    and not dev_mode_screen and not colony_naming_mode):
+                _toggle_fullscreen()
+                continue
+        # Music toggle: M key only. (Earlier versions also matched raw scancodes
+        # 228/229, which are actually Right Ctrl / Right Shift in SDL2.)
+        _is_music_key = (event.type == pygame.KEYDOWN and event.key == pygame.K_m)
         if _is_music_key and event.type == pygame.KEYDOWN:
             # Don't toggle music via K_m if the player is typing a colony name
             if event.key == pygame.K_m and colony_naming_mode:
@@ -4589,7 +6493,10 @@ while True:
                 music_enabled = not music_enabled
                 try:
                     if music_enabled:
-                        _load_track(_music_queue[_music_q_idx] if _music_queue else TRACK_BASE)
+                        pygame.mixer.music.unpause()          # pick up where it paused...
+                        if not pygame.mixer.music.get_busy():  # ...or start the current track
+                            _current_track = None
+                            _load_track(_music_queue[_music_q_idx] if _music_queue else TRACK_BASE)
                     else:
                         pygame.mixer.music.pause()
                 except Exception: pass
@@ -4607,8 +6514,11 @@ while True:
         if event.type == pygame.KEYDOWN and show_about:
             if event.key in (pygame.K_ESCAPE, pygame.K_RETURN):
                 show_about = False
-        if event.type == pygame.KEYDOWN and not game_over and not choosing_difficulty and not dev_mode_screen:
-            if event.key == pygame.K_f and game_stats['food'] >= FORAGER_COST and len(anthills) > 0 and not game_paused:
+        if (event.type == pygame.KEYDOWN and not game_over and not choosing_difficulty and not dev_mode_screen
+                and not (pygame.key.get_mods() & (pygame.KMOD_META | pygame.KMOD_CTRL))):
+            if colony_naming_mode:
+                pass   # typing a colony name: f and g are letters, not hotkeys
+            elif event.key == pygame.K_f and game_stats['food'] >= FORAGER_COST and len(anthills) > 0 and not game_paused:
                 sp = random.choice(anthills).pos
                 _n = 10 if game_stats['food']>=1000 else (5 if game_stats['food']>=500 else (2 if game_stats['food']>=100 else 1))
                 for _ in range(_n):
@@ -4624,32 +6534,49 @@ while True:
                         game_stats['food'] -= GUARD_COST
                         ants.append(Ant(sp.x, sp.y, "guard"))
                 seen_roles.add("guard"); play_sound(sfx_create)
-        if event.type == pygame.KEYDOWN and event.key == pygame.K_p and not game_over and not choosing_difficulty and not dev_mode_screen:
+        # Tab: jump the camera to the next of the player's anthills
+        if (event.type == pygame.KEYDOWN and event.key == pygame.K_TAB and anthills
+                and not choosing_difficulty and not dev_mode_screen and not colony_naming_mode):
+            _tab_hill_idx = (_tab_hill_idx + 1) % len(anthills)
+            _th = anthills[_tab_hill_idx]
+            cam_x = max(0.0, min(MAP_W - SCREEN_WIDTH, _th.pos.x - SCREEN_WIDTH / 2))
+            cam_y = max(0.0, min(MAP_H - PLAY_H, _th.pos.y - PLAY_H / 2))
+        # P: pause / resume
+        if event.type == pygame.KEYDOWN and event.key == pygame.K_p and not colony_naming_mode and not game_over and not choosing_difficulty and not dev_mode_screen and not _victory_prompt:
             game_paused = not game_paused
 
         # --- Dev mode in-game command input ---
         # While playing a dev session, type a command and press Enter to execute.
-        # Commands: "all" — spawn 5 of every ant role at a random anthill.
+        # Commands: "hill" (place an enemy anthill), "queen" (free queen), "all" (spawn 5 of
+        # every role), "road" (toggle highways), "horde" (toggle enemy ant cap).
         if dev_mode_active and not colony_naming_mode and event.type == pygame.KEYDOWN:
             if event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
                 _cmd = _dev_cmd_buf.strip().lower()
                 _dev_cmd_buf = ""
                 if _cmd == "hill" and not game_paused:
                     _dev_place_hill = True  # next map click places an enemy anthill
+                elif _cmd == "road":
+                    ROADS_ENABLED = not ROADS_ENABLED  # toggle anthill highways
+                    _dev_cmd_msg = f"Highways toggled {'ON' if ROADS_ENABLED else 'OFF'}"
+                    _dev_cmd_msg_until = pygame.time.get_ticks() + 3000
+                elif _cmd == "horde":
+                    enemy_ant_cap_enabled = not enemy_ant_cap_enabled  # toggle enemy ant cap
+                    _dev_cmd_msg = f"Enemy ant cap toggled {'ON' if enemy_ant_cap_enabled else 'OFF'}"
+                    _dev_cmd_msg_until = pygame.time.get_ticks() + 3000
                 elif _cmd == "queen" and anthills and not game_paused:
-                    # Spawn a queen heading to the nearest defeated enemy anthill
-                    _targeted = {id(q.target_anthill) for q in queen_ants}
-                    _converted_positions = {(int(ah.pos.x), int(ah.pos.y)) for ah in anthills}
-                    _dest_dev = next((eh for eh in enemy_anthills
-                                      if not eh.alive
-                                      and id(eh) not in _targeted
-                                      and (int(eh.pos.x), int(eh.pos.y)) not in _converted_positions), None)
-                    if _dest_dev is None and enemy_anthills:
-                        _dest_dev = enemy_anthills[0]  # dev: target any anthill
-                    if _dest_dev:
-                        _start = random.choice(anthills).pos
-                        queen_ants.append(QueenAnt(_start, _dest_dev))
-                        play_sound(sfx_queen)
+                    # Dev version of the Queen button: free, and any enemy anthill
+                    # (defeated or not) can be picked. Typing "queen" again cancels.
+                    if not enemy_anthills:
+                        _dev_queen_mode = False
+                        _dev_cmd_msg = "No enemy anthills to send a queen to"
+                        _dev_cmd_msg_until = pygame.time.get_ticks() + 3000
+                    else:
+                        _dev_queen_mode = not _dev_queen_mode
+                        if _dev_queen_mode:
+                            _dev_place_hill = False
+                            build_mode = False; build_mode_rally = False
+                            build_mode_forage = False; build_mode_queen = False
+                            build_mode_aphid_farm = False
                 elif _cmd == "all" and anthills and not game_paused:
                     _ALL_ROLES = [
                         "forager","scout","carrier","porter","hauler",
@@ -4717,6 +6644,11 @@ while True:
                     dev_active_field = 0
                     dev_mode_screen  = True
 
+        # Right-click on the map: cancel a placement mode or the active rally/siege
+        if (event.type == pygame.MOUSEBUTTONDOWN and event.button == 3 and not choosing_difficulty
+                and not dev_mode_screen and not game_over and not toolbar_rect.collidepoint(event.pos)):
+            _cancel_orders()
+            continue
         dragging = (event.type == pygame.MOUSEMOTION and pygame.mouse.get_pressed()[0])
         clicking = (event.type == pygame.MOUSEBUTTONDOWN and event.button == 1)
 
@@ -4744,8 +6676,54 @@ while True:
                 cam_x = max(0.0, min(MAP_W - SCREEN_WIDTH, cam_x))
                 cam_y = max(0.0, min(MAP_H - PLAY_H, cam_y))
                 continue  # don't process as a game click
+            # Off-screen attack arrows and the siege panel jump the camera
+            if clicking and _victory_prompt:
+                if _victory_btns is not None and _victory_btns[0].collidepoint(mp):
+                    _victory_prompt = False; game_paused = False
+                    game_won = True; game_over = True        # accept: record the win...
+                    play_sound(sfx_queen)
+                    _summary = _build_summary()
+                    reset_game()                             # ...and return to the start screen
+                    continue
+                elif _victory_btns is not None and _victory_btns[1].collidepoint(mp):
+                    _victory_prompt = False; game_paused = False
+                    _victory_declined = True                 # keep playing; no further prompts
+                    _push_event("Victory declined - the colony fights on!", (200, 220, 255))
+                continue   # the prompt swallows every other click
+            if clicking and _lowfps_btns is not None and not choosing_difficulty:
+                if _lowfps_btns[0].collidepoint(mp):
+                    fast_graphics = True; _lowfps_btns = None; _lowfps_frames = 0; _lowfps_showing = False
+                    _push_event("Switched to Fast Graphics", (180, 220, 255))
+                    continue
+                if _lowfps_btns[1].collidepoint(mp):
+                    _lowfps_btns = None; _lowfps_frames = 0; _lowfps_showing = False   # closes it; may return once more this game
+                    continue
+            # Clicking a rally marker on the map cancels that rally
+            if (clicking and _rally_click_spots and not build_mode_rally and not build_mode_forage
+                    and not build_mode_queen and not toolbar_rect.collidepoint(mp)):
+                _hit_r = next((r for (cx_, cy_, rad_, r) in _rally_click_spots
+                               if (mp[0] - cx_) ** 2 + (mp[1] - cy_) ** 2 <= rad_ * rad_), None)
+                if _hit_r == "forage":
+                    _cancel_forage()
+                    continue
+                if _hit_r is not None:
+                    _end_rally(_hit_r, f"{_rally_name(_hit_r)} called off")
+                    continue
+            if clicking and not choosing_difficulty and not dev_mode_screen:
+                _jump = None
+                for _ar_rect, _ar_hill in _alert_arrow_rects:
+                    if _ar_rect.collidepoint(mp): _jump = _ar_hill.pos; break
+                if _jump is None and _attack_banner is not None and _attack_banner[0].collidepoint(mp):
+                    _jump = _attack_banner[1].pos
+                if _jump is None:
+                    for _spr, _spr_r in _siege_panel_rects:
+                        if _spr.collidepoint(mp) and _spr_r in rallies:
+                            _jump = _spr_r.target.pos; break
+                if _jump is not None:
+                    cam_x = max(0.0, min(MAP_W - SCREEN_WIDTH, _jump.x - SCREEN_WIDTH / 2))
+                    cam_y = max(0.0, min(MAP_H - PLAY_H, _jump.y - PLAY_H / 2))
+                    continue
 
-            # --- Developer sub-screen clicks ---
             # Settings buttons always available on every screen
             if clicking:
                 if sfx_btn.collidepoint(mp):
@@ -4757,10 +6735,15 @@ while True:
                 elif music_btn.collidepoint(mp):
                     music_enabled = not music_enabled
                     try:
-                        if music_enabled: _load_track(_music_queue[_music_q_idx] if _music_queue else TRACK_BASE)
+                        if music_enabled:
+                            pygame.mixer.music.unpause()
+                            if not pygame.mixer.music.get_busy():
+                                _current_track = None
+                                _load_track(_music_queue[_music_q_idx] if _music_queue else TRACK_BASE)
                         else: pygame.mixer.music.pause()
                     except Exception: pass
 
+            # --- Developer sub-screen clicks ---
             if dev_mode_screen and clicking:
                 _field_rects = _DEV_FIELD_RECTS
                 for fi, fr in enumerate(_field_rects):
@@ -4779,7 +6762,7 @@ while True:
                         game_stats['leaves'] = _leaves_val
                         game_timer         = _threat_val * 3960
                         difficulty_speed   = _speed
-                        grace_timer        = 60 * 20  # was 30s — shorter pre-threat window
+                        grace_timer        = 60 * 20  # 20-second grace period in dev mode
                         if _speed == 0.8: grace_timer = BEGINNER_GRACE_FRAMES  # beginner grace period
                         # All modes: side branches off by default
                         for _sb in ("scavenger","harvester","undertaker","gravekeeper","necrophorist","poison_ant","leaf_cutter","aphid_farmer"):
@@ -4788,16 +6771,12 @@ while True:
                         dev_mode_screen    = False
                         choosing_difficulty = False
                         dev_mode_active    = True
-                        # Beginner gets extra grace time to learn controls
-                        if _speed == 0.8: grace_timer = BEGINNER_GRACE_FRAMES  # beginner grace period
                     except ValueError:
                         pass
                 _back_rect = pygame.Rect(SCREEN_WIDTH//2 - 130, 630, 120, 40)
                 if _back_rect.collidepoint(mp):
                     dev_mode_screen = False
                 # Enemy anthill toggle
-
-
                 _eah_rect_dev = pygame.Rect(SCREEN_WIDTH//2 + 140, 570, 220, 50)
                 if _eah_rect_dev.collidepoint(mp):
                     enemy_anthill_enabled = not enemy_anthill_enabled
@@ -4820,7 +6799,7 @@ while True:
                         choosing_difficulty = False
                         if speed == 0.8:
                             game_stats['food'] = 30  # beginner bonus starting food
-                        # Beginner: 4 min grace; Hard/Extreme: shorter grace
+                        # Beginner: 3 min grace; Hard/Extreme: 25% shorter grace
                         if speed == 0.8:
                             grace_timer = BEGINNER_GRACE_FRAMES  # beginner grace period
                         elif speed >= 1.8:
@@ -4831,6 +6810,10 @@ while True:
                         if speed == 0.8: advancement_toggles["scout"] = False  # beginner: scout off
 
 
+                # Full screen button (left of About)
+                if pygame.Rect(SCREEN_WIDTH - 250, PLAY_H - 50, 120, 34).collidepoint(mp) and not show_about:
+                    _toggle_fullscreen()
+                    continue
                 # About button
                 _about_btn = pygame.Rect(SCREEN_WIDTH - 120, PLAY_H - 50, 100, 34)
                 if _about_btn.collidepoint(mp):
@@ -4843,14 +6826,14 @@ while True:
                                             PLAY_H // 2 - _ov_h_c // 2, _ov_w_c, _ov_h_c)
                     if not _ov_panel.collidepoint(mp):
                         show_about = False
-                # Enemy anthill toggle
+                # Enemy anthill toggle (hidden; see SHOW_HOME_ENEMY_ANTHILL_TOGGLE)
                 _eah_rect = pygame.Rect(cx_d - 160, 660, 320, 40)
-                if _eah_rect.collidepoint(mp):
+                if SHOW_HOME_ENEMY_ANTHILL_TOGGLE and _eah_rect.collidepoint(mp):
                     enemy_anthill_enabled = not enemy_anthill_enabled
                 continue   # skip all other input while on difficulty screen
-            if scent_slider.inflate(0,20).collidepoint(mp) and not choosing_difficulty and not dev_mode_screen: pheromone_influence = max(0.0,min(1.0,(mp[0]-scent_slider.left)/scent_slider.width))
-            elif deposit_slider.inflate(0,20).collidepoint(mp) and not choosing_difficulty and not dev_mode_screen: deposit_strength = max(0.0,min(2.0,((mp[0]-deposit_slider.left)/deposit_slider.width)*2.0))
-            elif evap_slider.inflate(0,20).collidepoint(mp) and not choosing_difficulty and not dev_mode_screen: evap_rate = 0.970+max(0.0,min(1.0,(mp[0]-evap_slider.left)/evap_slider.width))*0.029
+            if scent_slider.inflate(0,20).collidepoint(mp) and not choosing_difficulty and not dev_mode_screen: pheromone_influence = max(0.0,min(1.0,(mp[0]-scent_slider.left)/scent_slider.width))*SCENT_MAX
+            elif deposit_slider.inflate(0,20).collidepoint(mp) and not choosing_difficulty and not dev_mode_screen: deposit_strength = max(0.0,min(1.0,(mp[0]-deposit_slider.left)/deposit_slider.width))*DEPOSIT_MAX
+            elif evap_slider.inflate(0,20).collidepoint(mp) and not choosing_difficulty and not dev_mode_screen: evap_rate = _evap_from_slider((mp[0]-evap_slider.left)/evap_slider.width)
 
 
             # Confirmation modal click handling — intercepts all other game clicks
@@ -4864,8 +6847,13 @@ while True:
                     _confirm_reset = False; reset_game()
                 elif _no_rect.collidepoint(mp) or not pygame.Rect(_mo_x, _mo_y, _mo_w, _mo_h).collidepoint(mp):
                     _confirm_reset = False  # cancel
+                continue   # the modal swallows every click
 
             if clicking and not choosing_difficulty and not dev_mode_screen:
+                # A click that places something, or gives a leaf order, must not also
+                # pick up leaves or open the naming of an anthill under the cursor
+                _map_click_used = (build_mode or build_mode_rally or build_mode_forage or build_mode_queen
+                                   or build_mode_aphid_farm or _dev_place_hill or _dev_queen_mode)
                 for role, rect in tech_tree_rects.items():
                     if rect.collidepoint(mp):
                         if dev_mode_active and role in ("forager", "guard") and anthills:
@@ -4889,17 +6877,18 @@ while True:
                                 advancement_toggles[role] = not advancement_toggles[role]
                                 _dev_last_click[role] = now_ms
                             break  # only process one tree node per click
-                if pause_btn.collidepoint(mp): game_paused = not game_paused
-                elif preset_1_btn.collidepoint(mp): pheromone_influence,deposit_strength,evap_rate = 0.73,0.54,0.99108
+                if pause_btn.collidepoint(mp):
+                    if not game_over: game_paused = not game_paused
+                elif preset_1_btn.collidepoint(mp): pheromone_influence,deposit_strength,evap_rate = PHEROMONE_DEFAULTS
                 elif reset_btn.collidepoint(mp):
                     if not game_over and difficulty_mult > 4.0:
                         _confirm_reset = True  # show confirmation modal
                     else:
                         reset_game()
-                elif game_over and pygame.Rect(SCREEN_WIDTH//2 - 140, PLAY_H//2 + 110, 280, 60).collidepoint(mp): reset_game()
+                elif game_over and PLAY_AGAIN_RECT.collidepoint(mp): reset_game()
                 elif hill_btn.collidepoint(mp) and game_stats['food']>=5 and len(anthills)==0 and not game_paused:
                     build_mode = not build_mode
-                    if build_mode: build_mode_rally = False  # deselect rally
+                    if build_mode: build_mode_rally = build_mode_forage = build_mode_queen = build_mode_aphid_farm = False
                 elif dev_mode_active and toolbar_rect.collidepoint(mp) and dev_lizard_btn.collidepoint(mp) and not game_paused and not game_over:
                     lizards.append(Lizard(max(1.0, difficulty_mult)))
                     alive_lizards += 1
@@ -4915,6 +6904,15 @@ while True:
                       and game_stats['food'] >= APHID_FARM_FOOD_COST
                       and game_stats.get('leaves', 0) >= APHID_FARM_LEAF_COST):
                     build_mode_aphid_farm = not build_mode_aphid_farm
+                    if build_mode_aphid_farm: build_mode_rally = build_mode_forage = build_mode_queen = False
+                elif (forager_btn.collidepoint(mp) and (pygame.key.get_mods() & pygame.KMOD_SHIFT)
+                      and not game_over and not game_paused and len(anthills)>0):
+                    auto_buy_forager = not auto_buy_forager  # shift+click toggles continuous buying
+                    play_sound(sfx_create)
+                elif (guard_btn.collidepoint(mp) and (pygame.key.get_mods() & pygame.KMOD_SHIFT)
+                      and not game_over and not game_paused and len(anthills)>0):
+                    auto_buy_guard = not auto_buy_guard
+                    play_sound(sfx_create)
                 elif forager_btn.collidepoint(mp) and game_stats['food']>=FORAGER_COST and not game_over and not game_paused and len(anthills)>0:
                     sp = random.choice(anthills).pos
                     _n = 10 if game_stats['food']>=1000 else (5 if game_stats['food']>=500 else (2 if game_stats['food']>=100 else 1))
@@ -4927,14 +6925,15 @@ while True:
                     if _spawned:
                         seen_roles.add("forager")
                         play_sound(sfx_create)
-                elif rally_btn.collidepoint(mp) and not game_over and not game_paused and rally_cooldown == 0:
+                elif (rally_btn.collidepoint(mp) and not game_over and not game_paused and rally_charges > 0
+                      and len(rallies) < MAX_RALLIES):
                     build_mode_rally = not build_mode_rally  # toggle; re-click deselects
-                    if build_mode_rally: build_mode = False; build_mode_forage = False
+                    if build_mode_rally: build_mode = build_mode_forage = build_mode_queen = build_mode_aphid_farm = False
                 elif forage_btn.collidepoint(mp) and not game_over and not game_paused and forage_cooldown == 0:
                     _has_foragers_btn = _frame_has_forager
                     if _has_foragers_btn:
                         build_mode_forage = not build_mode_forage
-                        if build_mode_forage: build_mode = False; build_mode_rally = False
+                        if build_mode_forage: build_mode = build_mode_rally = build_mode_queen = build_mode_aphid_farm = False
                 elif guard_btn.collidepoint(mp) and game_stats['food']>=GUARD_COST and not game_over and not game_paused and len(anthills)>0:
                     sp = random.choice(anthills).pos
                     _n = 10 if game_stats['food']>=1000 else (5 if game_stats['food']>=500 else (2 if game_stats['food']>=100 else 1))
@@ -4947,8 +6946,8 @@ while True:
                     if _spawned:
                         seen_roles.add("guard")
                         play_sound(sfx_create)
-                # --- Leaf-cutter ant click commands (skip during anthill build mode) ---
-                if not game_over and not game_paused and not toolbar_rect.collidepoint(mp) and not build_mode:
+                # --- Leaf-cutter ant click commands (skipped while placing something) ---
+                if not game_over and not game_paused and not toolbar_rect.collidepoint(mp) and not _map_click_used:
                     # Use world coordinates for game-area clicks
                     wmp = world_mp
 
@@ -4977,7 +6976,7 @@ while True:
                                 selected_leaf_cutter.state = "lc_placing"
                             # else: too close to anthill — silently cancel
                         selected_leaf_cutter = None
-                        leaf_cutter_mode = None
+                        _map_click_used = True
 
                     else:
                         # Check if player clicked a carrying ant to select it
@@ -4989,7 +6988,7 @@ while True:
                                     break
                         if _clicked_ant is not None:
                             selected_leaf_cutter = _clicked_ant
-                            leaf_cutter_mode = "carrying"
+                            _map_click_used = True
                         else:
                             # Check if player clicked a leaf on the ground
                             _clicked_leaf = None
@@ -5020,11 +7019,9 @@ while True:
                                 # Click on empty ground — deselect everything
                                 selected_leaf = None
 
-                # Aphid farm placement — must be checked before leaf/ant click logic
+                # Aphid farm placement
                 if not toolbar_rect.collidepoint(mp) and build_mode_aphid_farm and not game_paused:
-                    _ok = (not anthills or all(
-                        math.hypot(world_mp[0]-_pah.pos.x, world_mp[1]-_pah.pos.y) > 100
-                        for _pah in anthills))
+                    _ok = _aphid_spot_ok(world_mp[0], world_mp[1])
                     _can_afford = (game_stats['food'] >= APHID_FARM_FOOD_COST and
                                    game_stats.get('leaves', 0) >= APHID_FARM_LEAF_COST)
                     if _ok and _can_afford:
@@ -5049,7 +7046,7 @@ while True:
                 _NON_CLICK_DISMISS = {"place_hill"}
                 if difficulty_speed == 0.8 and not game_over:
                     _active_tips = _get_active_tips(
-                            difficulty_speed, anthills, ants, dead_enemies,
+                            anthills, ants, dead_enemies,
                             seen_roles, alive_beetles, alive_caterpillars,
                             alive_lizards, game_timer, game_stats)
                     _ms2 = pygame.time.get_ticks() - _last_tip_dismissed_at
@@ -5066,11 +7063,27 @@ while True:
                                         _last_tip_dismissed_at = pygame.time.get_ticks()
                             break  # only ever check the first undismissed tip
 
+                # Dev: free queen to a clicked enemy anthill
+                if _dev_queen_mode and dev_mode_active and not toolbar_rect.collidepoint(mp) and not game_paused and anthills:
+                    _dq_opts = [eh for eh in enemy_anthills
+                                if math.hypot(world_mp[0]-eh.pos.x, world_mp[1]-eh.pos.y) < QUEEN_TARGET_CLICK_R]
+                    if _dq_opts:
+                        _dq_eh = min(_dq_opts, key=lambda eh: math.hypot(world_mp[0]-eh.pos.x, world_mp[1]-eh.pos.y))
+                        _dq_start = min(anthills, key=lambda ah: ah.pos.distance_to(_dq_eh.pos)).pos
+                        queen_ants.append(QueenAnt(_dq_start, _dq_eh))
+                        play_sound(sfx_queen)
+                        _dev_queen_mode = False
+                        _dev_cmd_msg = "Queen sent" + ("" if not _dq_eh.alive else " (she'll wait until it falls)")
+                        _dev_cmd_msg_until = pygame.time.get_ticks() + 3000
                 # Dev: enemy anthill placement
-                if _dev_place_hill and dev_mode_active and not toolbar_rect.collidepoint(mp) and not game_paused:
+                if (_dev_place_hill and dev_mode_active and not toolbar_rect.collidepoint(mp) and not game_paused
+                        and not _anthill_spot_free(world_mp[0], world_mp[1])):
+                    _dev_cmd_msg = "Too close to another anthill - click somewhere else"
+                    _dev_cmd_msg_until = pygame.time.get_ticks() + 3000
+                elif _dev_place_hill and dev_mode_active and not toolbar_rect.collidepoint(mp) and not game_paused:
                     _dev_eh = EnemyAnthill()
                     _dev_eh.pos = pygame.Vector2(float(world_mp[0]), float(world_mp[1]))
-                    _dev_eh._surf = _dev_eh._build_surface()
+                    _dev_eh._surf = _dev_eh._build_surface().convert_alpha()
                     for _ in range(ENEMY_ANTHILL_INITIAL_ANTS):
                         enemy_ants.append(EnemyAnt(world_mp[0], world_mp[1], _dev_eh.pos))
                     enemy_anthills.append(_dev_eh)
@@ -5080,8 +7093,11 @@ while True:
                 # Forage point placement
                 if build_mode_forage and not toolbar_rect.collidepoint(mp) and not game_paused:
                     _ftx, _fty = float(world_mp[0]), float(world_mp[1])
+                    if forage_point is not None:
+                        _cancel_forage(msg=None)     # a new signal replaces the old one
                     forage_point = (_ftx, _fty)
                     forage_cooldown = FORAGE_COOLDOWN
+                    forage_timer    = FORAGE_DURATION
                     build_mode_forage = False
                     forage_used_once = True
                     # Assign forage target to half of forager-class ants (random shuffle)
@@ -5095,43 +7111,74 @@ while True:
                 _has_guards_now = any(a.alive and a.role in
                     ("guard","fire_ant","soldier","major_soldier","super_major","poison_ant")
                     for a in ants)
-                if build_mode_rally and _has_guards_now and not toolbar_rect.collidepoint(mp) and not game_paused:
+                if (build_mode_rally and _has_guards_now and not toolbar_rect.collidepoint(mp) and not game_paused
+                        and len(rallies) < MAX_RALLIES):
                     # Check if player clicked on or near an enemy to target-follow it
                     _RALLY_ROLES = ("guard","fire_ant","soldier","major_soldier","super_major","poison_ant")
                     _clicked_enemy = None
-                    _click_radius = 30  # px in world coords
-                    for _ce in list(enemy_ants) + list(beetles) + list(lizards):
-                        if getattr(_ce, 'alive', False):
-                            if math.hypot(world_mp[0]-_ce.pos.x, world_mp[1]-_ce.pos.y) < _click_radius:
-                                _clicked_enemy = _ce
-                                break
-                    rally_target_enemy = _clicked_enemy
-                    rally_point   = (float(_clicked_enemy.pos.x), float(_clicked_enemy.pos.y)) if _clicked_enemy else (float(world_mp[0]), float(world_mp[1]))
-                    rally_timer   = RALLY_DURATION
-                    rally_cooldown = RALLY_COOLDOWN
+                    _ce_best = HUNT_CLICK_RADIUS         # the creature nearest the click wins
+                    for _ce in enemy_ants + beetles + lizards + caterpillars + antlions:
+                        _ce_d = math.hypot(world_mp[0]-_ce.pos.x, world_mp[1]-_ce.pos.y)
+                        if _ce.alive and _ce_d < _ce_best:
+                            _ce_best, _clicked_enemy = _ce_d, _ce
+                    # Clicking near an enemy anthill sieges it (takes priority over units)
+                    _clicked_hill = None
+                    for _eh in enemy_anthills:
+                        if _eh.alive and math.hypot(world_mp[0]-_eh.pos.x, world_mp[1]-_eh.pos.y) < SIEGE_CLICK_RADIUS:
+                            _clicked_hill = _eh
+                            break
+                    if _clicked_hill is not None:
+                        _clicked_enemy = None
+                    # Clicking near one of your own anthills sets a home defence rally
+                    _clicked_home = None
+                    if _clicked_hill is None and _clicked_enemy is None:
+                        for _hh in anthills:
+                            if math.hypot(world_mp[0]-_hh.pos.x, world_mp[1]-_hh.pos.y) < SIEGE_CLICK_RADIUS:
+                                _clicked_home = _hh; break
+                    if _clicked_home is not None:
+                        _new_r = Rally("defend", (float(_clicked_home.pos.x), float(_clicked_home.pos.y)), _clicked_home)
+                        _push_event((colony_names.get(id(_clicked_home)) or "Anthill") + " - guards rallying to defend", (140, 220, 255))
+                    elif _clicked_hill is not None:
+                        _new_r = Rally("siege", (float(_clicked_hill.pos.x), float(_clicked_hill.pos.y)), _clicked_hill)
+                    elif _clicked_enemy is not None:
+                        _new_r = Rally("hunt", (float(_clicked_enemy.pos.x), float(_clicked_enemy.pos.y)), _clicked_enemy)
+                    else:
+                        _new_r = Rally("point", (float(world_mp[0]), float(world_mp[1])))
+                    rallies.append(_new_r)
+                    del rallies[:-MAX_RALLIES]          # safety: never more than MAX_RALLIES
+                    rally_charges -= 1                  # each placement uses one stacked charge
+                    if rally_cooldown == 0:
+                        rally_cooldown = RALLY_COOLDOWN  # start recharging
                     build_mode_rally = False
-                    for _a in ants:
-                        if _a.alive and _a.role in _RALLY_ROLES:
-                            _a._follows_rally = (random.random() < 0.5)
-                # Queen button — send a queen to the next defeated enemy anthill
+                    # Send half of the guard-type ants that aren't on another rally
+                    # (at least one); if all are busy, borrow half of everyone.
+                    _rally_ants = [a for a in ants if a.alive and a.role in _RALLY_ROLES]
+                    _free = [a for a in _rally_ants if a._rally is None] or _rally_ants
+                    random.shuffle(_free)
+                    for _a in _free[:max(1, len(_free) // 2)]:
+                        _a._rally = _new_r
+                        _a._road_plan = None
+                # Queen button — toggles queen targeting; next map click on a
+                # defeated enemy anthill sends the queen there.
                 if (queen_btn.collidepoint(mp) and not game_paused and not game_over
                         and defeated_anthills_available > 0
                         and game_stats['food'] >= QUEEN_COST
-                        and anthills):
-                    # Find an unoccupied defeated anthill (alive=False, not already targeted,
-                    # and not already converted to a player anthill)
-                    _targeted = {id(q.target_anthill) for q in queen_ants}
-                    _converted_positions = {(int(ah.pos.x), int(ah.pos.y)) for ah in anthills}
-                    _dest_eh = next((eh for eh in enemy_anthills
-                                     if not eh.alive
-                                     and id(eh) not in _targeted
-                                     and (int(eh.pos.x), int(eh.pos.y)) not in _converted_positions), None)
-                    if _dest_eh:
+                        and anthills and _queen_targets()):
+                    build_mode_queen = not build_mode_queen
+                    if build_mode_queen:
+                        build_mode = build_mode_rally = build_mode_forage = build_mode_aphid_farm = False
+                elif (build_mode_queen and not toolbar_rect.collidepoint(mp)
+                        and not game_paused and not game_over and anthills):
+                    _q_opts = [eh for eh in _queen_targets()
+                               if math.hypot(world_mp[0]-eh.pos.x, world_mp[1]-eh.pos.y) < QUEEN_TARGET_CLICK_R]
+                    if _q_opts and game_stats['food'] >= QUEEN_COST and defeated_anthills_available > 0:
+                        _dest_eh = min(_q_opts, key=lambda eh: math.hypot(world_mp[0]-eh.pos.x, world_mp[1]-eh.pos.y))
                         game_stats['food'] -= QUEEN_COST
                         defeated_anthills_available -= 1
-                        _start = random.choice(anthills).pos
+                        _start = min(anthills, key=lambda ah: ah.pos.distance_to(_dest_eh.pos)).pos
                         queen_ants.append(QueenAnt(_start, _dest_eh))
                         play_sound(sfx_queen)
+                        build_mode_queen = False
 
                 # Click on placed anthill to rename it.
                 # Clicking anywhere else on the map dismisses naming mode.
@@ -5142,7 +7189,8 @@ while True:
                                    world_mp[1]-_naming_anthill.pos.y) < 30)
                     if not _hit_naming_ah:
                         colony_naming_mode = False; _naming_anthill = None
-                if anthills and not build_mode and not game_paused and not game_over:
+                if (anthills and not _map_click_used and not toolbar_rect.collidepoint(mp)
+                        and not game_paused and not game_over):
                     for _ah_click in anthills:
                         if math.hypot(world_mp[0]-_ah_click.pos.x, world_mp[1]-_ah_click.pos.y) < 30:
                             if colony_naming_mode and _naming_anthill is _ah_click:
@@ -5153,23 +7201,14 @@ while True:
                 if not toolbar_rect.collidepoint(mp) and build_mode and len(anthills)==0 and not game_paused:
                     _on_leaf = any(math.hypot(world_mp[0]-lf.x, world_mp[1]-lf.y) < LEAF_RADIUS+20
                                   for lf in leaves if not lf.falling)
-                    if not _on_leaf:
+                    _hill_clear = _anthill_spot_free(world_mp[0], world_mp[1])
+                    if not _hill_clear:
+                        _push_event("Too close to another anthill", (255, 170, 120))
+                    if not _on_leaf and _hill_clear:
                         anthills.append(Anthill(world_mp[0],world_mp[1])); game_stats['food']-=5; build_mode=False
                         ants.append(Ant(world_mp[0], world_mp[1], "forager"))
                         seen_roles.add("forager")
                         play_sound(sfx_create)
-                    # Spawn enemy anthill only if enabled AND threat >= 3
-                    if enemy_anthill_enabled and not enemy_anthills and difficulty_mult >= 4.0:
-                        _eh = EnemyAnthill()
-                        # Nudge away from player if too close
-                        while _eh.pos.distance_to(pygame.Vector2(world_mp)) < 1200:
-                            _eh.pos.x = random.randint(MAP_W//4, MAP_W - 200)
-                            _eh.pos.y = random.randint(MAP_H//4, MAP_H - 200)
-                        # Spawn initial enemy ants
-                        for _ in range(ENEMY_ANTHILL_INITIAL_ANTS):
-                            enemy_ants.append(EnemyAnt(_eh.pos.x, _eh.pos.y, _eh.pos))
-                        enemy_anthills.append(_eh)
-
 
     # -----------------------------------------------------------------------
     # Game Timer & Difficulty Scaling
@@ -5189,7 +7228,6 @@ while True:
         # Auto-dismiss place_hill when anthill is placed (doesn't set gap — forager_intro is immediate)
         if anthills and "place_hill" not in beginner_tips_dismissed:
             beginner_tips_dismissed.add("place_hill")
-            _tip_paused_by = None
 
         # forager_intro: no auto-dismiss — stays until player clicks to dismiss
 
@@ -5200,6 +7238,7 @@ while True:
         # dismissal of tips whose conditions are trivially true at game start.
         _auto_dismissed_any = False
         def _check_auto_dismiss(tip_id, condition):
+            """Dismiss a tip that has been shown once its condition is met."""
             # Only dismiss if shown before AND condition now met
             if (condition and difficulty_speed == 0.8
                     and tip_id not in beginner_tips_dismissed
@@ -5220,9 +7259,10 @@ while True:
             _check_auto_dismiss("try_undertaker",     "undertaker" in seen_roles),
             _check_auto_dismiss("recruit_hint",       len([a for a in ants if a.role in ("forager","guard")]) > 1),
             _check_auto_dismiss("forage_hint",        forage_used_once),
-            _check_auto_dismiss("rally_explain",      rally_point is not None or rally_timer > 0),
+            _check_auto_dismiss("grace_intro",        grace_timer <= 0),
+            _check_auto_dismiss("rally_explain",      bool(rallies)),
             _check_auto_dismiss("colony_name_tip",    bool(colony_names.get(id(anthills[0]),"")) if anthills else True),
-            _check_auto_dismiss("rally_hint",         rally_point is not None or rally_timer > 0),
+            _check_auto_dismiss("rally_hint",         bool(rallies)),
             _check_auto_dismiss("queen_available",    defeated_anthills_available == 0 or len(anthills) >= 2),
             _check_auto_dismiss("second_anthill",     len(anthills) < 2),
             _check_auto_dismiss("anthill_under_attack", all(ah.health >= ah.max_health for ah in anthills)),
@@ -5238,46 +7278,127 @@ while True:
             _last_tip_dismissed_at = pygame.time.get_ticks()
 
         if grace_timer > 0:
-            grace_timer -= 1
+            if anthills:            # grace only counts down once the first anthill is placed
+                grace_timer -= 1
             difficulty_mult = 0.0
             if grace_timer == 0:
                 # Grace just ended — reset spawn timers so enemies don't
                 # arrive immediately (they had been counting down in reset_game)
                 beetle_spawn_timer      = BEETLE_SPAWN_INTERVAL
                 caterpillar_spawn_timer = CATERPILLAR_SPAWN_INTERVAL
+        # Territory victory: control TERRITORY_WIN_FRAC of the map and hold it for TERRITORY_HOLD_FRAMES in a row.
+        # Living enemy anthills inside the territory cut a circle out of it; the
+        # territory is recomputed whenever enemy anthills appear or are destroyed.
+        if anthills and _enemy_hill_key() != _territory_eh_key:
+            _was_contested = _territory_contested
+            _update_territory(anthills)
+            if _territory_contested and not _was_contested:
+                _push_event("An enemy anthill is cutting into your territory - destroy it to win it back", (255, 170, 120))
+        if not game_over and not _victory_declined:
+            if _territory_frac >= TERRITORY_WIN_FRAC and _roads:
+                if _territory_hold == 0:
+                    _push_event(f"Territory at {_territory_frac*100:.0f}% - hold it to win!", (150, 255, 170))
+                _territory_hold += 1
+                if _territory_hold >= TERRITORY_HOLD_FRAMES:
+                    _victory_prompt = True; game_paused = True; _victory_preview = None
+                    _victory_at_frames = game_stats.get('play_frames', 0)
+            else:
+                if _territory_hold > 60:
+                    _push_event("Territory lost - victory timer reset", (255, 170, 120))
+                _territory_hold = 0
+        if anthills and not game_over:
+            game_stats['play_frames'] = game_stats.get('play_frames', 0) + 1
+            if len(_alive_ants) > game_stats.get('peak_ants', 0):
+                game_stats['peak_ants'] = len(_alive_ants)
+        # Auto-buy (shift+click Forager/Guard) — spend food as it comes in,
+        # one click-sized batch per AUTO_BUY_INTERVAL frames for each active order.
+        if (auto_buy_forager or auto_buy_guard) and anthills and not game_over:
+            _auto_buy_timer -= 1
+            if _auto_buy_sound_timer > 0: _auto_buy_sound_timer -= 1
+            if _auto_buy_timer <= 0:
+                _auto_buy_timer = AUTO_BUY_INTERVAL
+                _ab_any = False
+                for _ab_on, _ab_role, _ab_cost in ((auto_buy_forager, "forager", FORAGER_COST),
+                                                   (auto_buy_guard,   "guard",   GUARD_COST)):
+                    if not _ab_on or game_stats['food'] < _ab_cost: continue
+                    _ab_sp = random.choice(anthills).pos
+                    _ab_f = game_stats['food']
+                    _ab_n = 10 if _ab_f>=1000 else (5 if _ab_f>=500 else (2 if _ab_f>=100 else 1))
+                    for _ in range(_ab_n):
+                        if game_stats['food'] < _ab_cost: break
+                        game_stats['food'] -= _ab_cost
+                        ants.append(Ant(_ab_sp.x, _ab_sp.y, _ab_role))
+                        _ab_any = True
+                    seen_roles.add(_ab_role)
+                if _ab_any and _auto_buy_sound_timer == 0:
+                    play_sound(sfx_create)
+                    _auto_buy_sound_timer = 45  # don't spam the spawn sound
         # Rally and forage timers — gated by the not game_paused block above
-        if rally_timer > 0:
-            rally_timer -= 1
-            # If tracking an enemy, update rally_point to follow it; expire if dead
-            if rally_target_enemy is not None:
-                if getattr(rally_target_enemy, 'alive', False):
-                    rally_point = (float(rally_target_enemy.pos.x), float(rally_target_enemy.pos.y))
+        for _r in rallies[:]:
+            if _r.kind == "point":
+                _r.timer -= 1
+                if _r.timer <= 0: _end_rally(_r)
+                elif pygame._frame_counter % RALLY_RECRUIT_INTERVAL == 0:
+                    _recruit_for(_r, RALLY_RECRUIT_RADIUS)
+            elif _r.kind == "hunt":
+                # Lasts until the creature is dead (or no longer in the world) or the player cancels
+                _ht = _r.target
+                if getattr(_ht, "alive", False) and (_ht in enemy_ants or _ht in beetles or _ht in lizards
+                                                     or _ht in caterpillars or _ht in antlions):
+                    _r.point = (float(_ht.pos.x), float(_ht.pos.y))
+                    if pygame._frame_counter % RALLY_RECRUIT_INTERVAL == 0:
+                        _recruit_for(_r, RALLY_RECRUIT_RADIUS)
                 else:
-                    rally_target_enemy = None
-                    rally_point = None
-                    rally_timer = 0
-            if rally_timer <= 0:
-                rally_target_enemy = None
-                rally_point = None
-                for _a in ants:
-                    _a._follows_rally = False
-        if rally_cooldown > 0:
-            rally_cooldown -= 1
+                    _end_rally(_r)
+            elif _r.kind == "siege":
+                # Lasts until the enemy anthill falls; keeps recruiting nearby guards
+                if _r.target.alive:
+                    if pygame._frame_counter % SIEGE_RECRUIT_INTERVAL == 0:
+                        _recruit_for(_r, SIEGE_RECRUIT_RADIUS)
+                else:
+                    _end_rally(_r)
+            elif _r.kind == "defend":
+                # Lasts while the anthill is in danger; ends once it has been safe for a while
+                _dh = _r.target
+                if _dh not in anthills:
+                    _end_rally(_r)
+                    continue
+                _danger = _dh.under_attack_timer > 0 or any(
+                    _e.alive and _e.pos.distance_to(_dh.pos) < DEFEND_DANGER_RADIUS
+                    for _e in _enemy_grid.nearby(_dh.pos.x, _dh.pos.y, radius=3))
+                _r.safe = 0 if _danger else _r.safe + 1
+                if _r.safe >= DEFEND_SAFE_FRAMES:
+                    _end_rally(_r, (colony_names.get(id(_dh)) or "Anthill") + " is safe - defenders stand down", (140, 220, 255))
+                elif pygame._frame_counter % SIEGE_RECRUIT_INTERVAL == 0:
+                    _recruit_for(_r, DEFEND_RECRUIT_RADIUS)
+        # Rally charges refill one at a time, one per RALLY_COOLDOWN, up to RALLY_MAX_CHARGES
+        if rally_charges < RALLY_MAX_CHARGES:
+            if rally_cooldown > 0:
+                rally_cooldown -= 1
+            if rally_cooldown <= 0:
+                rally_charges += 1
+                rally_cooldown = RALLY_COOLDOWN if rally_charges < RALLY_MAX_CHARGES else 0
         if forage_cooldown > 0:
             forage_cooldown -= 1
+        if forage_timer > 0:
+            forage_timer -= 1
+            if forage_point is not None and pygame._frame_counter % FORAGE_RECRUIT_INTERVAL == 0:
+                _recruit_foragers()
+            if forage_timer == 0:
+                forage_point = None          # signal expired (ants already en route still arrive)
         if build_mode_forage and not _frame_has_forager:
             build_mode_forage = False
         if grace_timer == 0:
-            game_timer += difficulty_speed
+            game_timer += difficulty_speed * THREAT_PACE
             _snapshot_timer += 1
             if _snapshot_timer >= SNAPSHOT_INTERVAL:
                 _snapshot_timer = 0
                 # _take_snapshot(game_timer, game_stats['food'], ants, difficulty_mult, game_stats['score'])  # balance reporting disabled
             difficulty_mult = 1.0 + (game_timer / DIFF_MULT_DIVISOR)
-            
+
             current_max_beetles      = min(MAX_BEETLES_HARD_CAP,  max(1, int((MAX_BEETLES      + (difficulty_mult - 1.0) * 2) * difficulty_speed)))
             current_max_caterpillars = min(MAX_CATERPILLARS_HARD_CAP, max(1, int((MAX_CATERPILLARS  + (difficulty_mult - 1.0) * 1.5) * difficulty_speed)))
-            
+
             current_beetle_interval = max(90,  int(BEETLE_SPAWN_INTERVAL      / (difficulty_mult * difficulty_speed)))
             current_cat_interval    = max(180, int(CATERPILLAR_SPAWN_INTERVAL  / (difficulty_mult * difficulty_speed)))
 
@@ -5285,9 +7406,9 @@ while True:
             # In Beginner mode, beetle/caterpillar escalation starts gently:
             #   - No beetles until game_timer >= BEGINNER_BEETLE_DELAY
             #   - Max 1 beetle/caterpillar until game_timer >= BEGINNER_CAP_THRESHOLD
-            #   - Lizards hard-gated to difficulty_mult >= 5.0 in Beginner
+            #   - Lizards appear from difficulty_mult 5.0 (in every mode)
             _bgn = (difficulty_speed == 0.8)
-            _bgn_early = _bgn and game_timer < 900
+            _bgn_early = _bgn and game_timer < BEGINNER_BEETLE_DELAY
             _bgn_cap   = 1 if (_bgn and game_timer < BEGINNER_CAP_THRESHOLD) else current_max_beetles
             _bgn_cap_c = 1 if (_bgn and game_timer < BEGINNER_CAP_THRESHOLD) else current_max_caterpillars
             if not _bgn_early:
@@ -5302,8 +7423,8 @@ while True:
                     caterpillar_spawn_timer = current_cat_interval
                     if alive_caterpillars < _bgn_cap_c:
                         caterpillars.append(Caterpillar(difficulty_mult)); alive_caterpillars += 1
-                    
-            if difficulty_mult >= 3.0:
+
+            if ANTLIONS_ENABLED and difficulty_mult >= 3.0:
                 antlion_spawn_timer -= 1
                 if antlion_spawn_timer <= 0:
                     current_antlion_interval = max(MIN_ANTLION_INTERVAL, int(ANTLION_SPAWN_INTERVAL / ((difficulty_mult - 1.5) * difficulty_speed)))
@@ -5313,7 +7434,6 @@ while True:
                         antlions.append(Antlion(difficulty_mult)); alive_antlions += 1
 
             # LIZARD SPAWNING LOGIC (Late game boss)
-            # Beginner mode requires a higher difficulty_mult before lizards appear
             _lizard_threshold = 5.0  # threat level before first lizard spawn
             if difficulty_mult >= _lizard_threshold:
                 lizard_spawn_timer -= 1
@@ -5324,13 +7444,14 @@ while True:
                     if alive_lizards < current_max_lizards:
                         lizards.append(Lizard(difficulty_mult)); alive_lizards += 1
                         play_sound(sfx_lizard)
+                        _push_event("A lizard is coming!", (255, 170, 60))
 
         # --- Music manager tick (after lizard spawn so alive_lizards is current) ---
         if not choosing_difficulty and not dev_mode_screen:
             _music_tick(difficulty_mult, alive_lizards,
                         lizard_spawn_timer if not game_over else 9999,
                         current_lizard_interval if not game_over else 0,
-                        alive_beetles, alive_caterpillars)
+                        alive_beetles, alive_caterpillars, len(enemy_ants))
 
         # --- Aphid farm food production ---
         # _has_aphid_farmer is also used in the UI draw section below.
@@ -5341,7 +7462,7 @@ while True:
         if len(foods) < MAX_FOOD_COUNT:
             _MIN_FOOD_DIST = 28   # minimum pixels between food items
             _MAX_FOOD_DIST = 120  # maximum pixels from any existing food (cluster limit)
-            _src = random.choice(FOOD_SOURCES) if random.random() < 0.75 else \
+            _src = random.choice(FOOD_SOURCES) if random.random() < FOOD_CLUSTER_SHARE else \
                    pygame.Vector2(random.randint(20, MAP_W-20), random.randint(20, MAP_H-20))
             # Try up to 8 candidate positions; pick first that satisfies spacing rules
             for _attempt in range(8):
@@ -5356,7 +7477,7 @@ while True:
                 foods.append(Food(_src))  # fallback: just spawn near source
 
         # --- Rebuild spatial grids (every frame; every other in fast_graphics) ---
-        if not fast_graphics or game_timer % 2 == 0:
+        if not fast_graphics or pygame._frame_counter % 2 == 0:   # (game_timer is a float: its parity never repeats)
             _ant_grid.clear()
             for a in ants:
                 if a.alive: _ant_grid.insert(a, a.pos.x, a.pos.y)
@@ -5373,9 +7494,18 @@ while True:
             for _ea in enemy_ants:
                 if _ea.alive: _enemy_grid.insert(_ea, _ea.pos.x, _ea.pos.y)
 
+            _food_grid.clear()
+            for _fd in foods:
+                _food_grid.insert(_fd, _fd.pos.x, _fd.pos.y)
+
             _dead_ant_grid.clear()
+            _hill_ps = [h.pos for h in anthills] + [h.pos for h in enemy_anthills]
+            _safe_sq = TOXIC_HILL_SAFE_R * TOXIC_HILL_SAFE_R
             for da in dead_ants:
                 if not da.being_carried and da.death_timer > DEATH_GRACE:
+                    # Corpses lying on an anthill mound don't poison living ants
+                    if any((da.pos.x - _hp.x) ** 2 + (da.pos.y - _hp.y) ** 2 < _safe_sq for _hp in _hill_ps):
+                        continue
                     _dead_ant_grid.insert(da, da.pos.x, da.pos.y)
 
         # --- Bird spawning and update ---
@@ -5392,7 +7522,7 @@ while True:
         if _bird_override and not any(b.alive for b in birds):
             _stop_bird_music()
 
-        for h in anthills: h.update(ants)
+        for h in anthills: h.update()
 
         # --- Queen ant updates ---
         for _qa in queen_ants[:]:
@@ -5401,27 +7531,34 @@ while True:
                 queen_ants.remove(_qa)
 
         # --- Enemy ant colony update (only when feature is enabled) ---
-        # New anthill spawns each time difficulty_mult crosses a whole-number
-        # threshold (3.0, 4.0, 5.0 ...). No cap — spawns continue indefinitely.
+        # The first enemy anthill comes at threat 4.0, then one at each further
+        # ENEMY_ANTHILL_STEP. There is no limit on how many can appear. When the threat
+        # crosses a threshold, _first_eh_delay counts down and then enemy_colony_timer is
+        # set to 0, which places the anthill below.
         if not game_over and enemy_anthill_enabled:
-            # Once past 3.0 the timer ticks down every frame. Crossing the
-            # threshold sets the timer to 0 so the next frame triggers a spawn.
             if anthills and difficulty_mult >= 4.0:
                 if difficulty_mult >= _enemy_anthill_next_threshold:
-                    enemy_colony_timer = 0   # threshold crossed — attempt spawn this frame
+                    if _first_eh_delay > 0:
+                        _first_eh_delay -= 1     # each enemy anthill arrives a while after its threshold
+                        enemy_colony_timer = 1
+                    else:
+                        enemy_colony_timer = 0   # threshold crossed — attempt spawn this frame
                 else:
                     enemy_colony_timer = 1   # not yet — keep timer positive so spawn block skipped
             if enemy_colony_timer <= 0 and difficulty_mult >= 4.0 and anthills:
-                # Spawn a new enemy anthill far from the player anthill
-                # and far from any existing ALIVE enemy anthills (dead mounds don't block)
+                # Spawn a new enemy anthill far from the player's anthills and from
+                # living enemy anthills (every anthill also needs ANTHILL_MIN_SPACING room)
                 # As more anthills accumulate, relax the exclusion distances so
                 # the map never becomes geometrically impossible to place in.
                 _alive_ehs = [_eh for _eh in enemy_anthills if _eh.alive]
-                _n_alive = len(_alive_ehs)
-                # Relax player exclusion: 1200 → 600 → 200 as anthill count grows
-                _min_dist = max(200, ANTHILL_MIN_SPAWN_DIST - _n_alive * 100)
-                # Relax inter-anthill spacing: 600 → 200 as anthill count grows
-                _min_eh_dist = max(200, 600 - _n_alive * 50)
+                # Relax the exclusion distances by the TOTAL number of anthills on the
+                # map (player + living enemy + defeated mounds), so a map full of
+                # captured / defeated hills doesn't stop enemy anthills appearing.
+                _n_total = len(anthills) + len(enemy_anthills)
+                # Relax player exclusion: 1200 → 200 as the anthill count grows
+                _min_dist = max(200, ANTHILL_MIN_SPAWN_DIST - _n_total * 100)
+                # Relax spacing from living enemy anthills: 600 → 200
+                _min_eh_dist = max(200, 600 - _n_total * 50)
                 for _attempt in range(50):
                     _ex = random.randint(150, MAP_W - 150)
                     _ey = random.randint(150, MAP_H - 150)
@@ -5430,15 +7567,17 @@ while True:
                     _far_from_others = all(
                         math.hypot(_ex - _eh.pos.x, _ey - _eh.pos.y) >= _min_eh_dist
                         for _eh in _alive_ehs)
-                    if _far_from_player and _far_from_others:
+                    if _far_from_player and _far_from_others and _anthill_spot_free(_ex, _ey):
                         _new_eh = EnemyAnthill()
                         _new_eh.pos = pygame.Vector2(_ex, _ey)
-                        _new_eh._surf = _new_eh._build_surface()
+                        _new_eh._surf = _new_eh._build_surface().convert_alpha()
                         for _ in range(ENEMY_ANTHILL_INITIAL_ANTS):
                             enemy_ants.append(EnemyAnt(_ex, _ey, _new_eh.pos))
                         enemy_anthills.append(_new_eh)
-                        # Advance threshold: every 0.5 levels above 10, every 1.0 below
+                        _push_event("An enemy anthill has appeared", (255, 120, 90))
+                        # Set the threat level at which the next one is due
                         _advance_anthill_threshold(difficulty_mult)
+                        _first_eh_delay = LATER_ENEMY_ANTHILL_DELAY   # next one waits after its threshold too
                         enemy_colony_timer = 1  # park timer; threshold check drives next spawn
                         break
                 else:
@@ -5447,14 +7586,15 @@ while True:
             for _eh in enemy_anthills:
                 _eh.update(enemy_ants)  # stops spawning when alive=False
             for _ea in enemy_ants[:]:
-                _ea.update(ants, anthills, game_stats)
+                _ea.update(anthills, game_stats)
                 if not _ea.alive:
                     dead_enemies.append(DeadEnemy(_ea.pos.x, _ea.pos.y, "enemy_ant"))
                     enemy_ants.remove(_ea)
+                    game_stats['enemies_killed'] = game_stats.get('enemies_killed', 0) + 1
 
         # --- Leaf collision: run BEFORE entity updates so entities start each
-#     frame in valid (non-overlapping) positions. Two passes handle the case
-#     where pushing an ant out of leaf A moves it into adjacent leaf B. ---
+        #     frame in valid (non-overlapping) positions. Two passes handle the case
+        #     where pushing an ant out of leaf A moves it into adjacent leaf B. ---
         _leaf_passes = 1 if fast_graphics else 2
         for _ in range(_leaf_passes):
             for lf in leaves:
@@ -5472,18 +7612,15 @@ while True:
             # In fast mode, stagger updates: each ant updates every other frame.
             # Never skip ants with active forage targets, carrying bodies/enemies,
             # or a pending leaf detour (push_away sets _detour every frame for stuck ants).
-            _has_detour = getattr(a, '_detour', None) is not None
-            _skip = (fast_graphics and _ai % 2 != _frame_parity and
-                     not _has_detour and
-                     a.state not in ("carrying_body", "carrying_enemy", "lc_delivering") and
-                     getattr(a, "_forage_target", None) is None)
-            if _skip:
-                continue
-            # Catch-up: ants on alternating frames move 2× to maintain real-world speed
-            _smult = 2.0 if (fast_graphics and _ai % 2 == _frame_parity and
-                             not _has_detour and
-                             a.state not in ("carrying_body", "carrying_enemy", "lc_delivering") and
-                             getattr(a, "_forage_target", None) is None) else 1.0
+            _smult = 1.0
+            if fast_graphics:
+                _pinned = (a._detour is not None or a._forage_target is not None or
+                           a.state in ("carrying_body", "carrying_enemy", "lc_delivering"))
+                if not _pinned:
+                    if _ai % 2 != _frame_parity:
+                        continue
+                    # Catch-up: ants on alternating frames move 2× to maintain real-world speed
+                    _smult = 2.0
             a.update(foods, anthills, game_stats, dead_ants, dead_enemies, beetles, caterpillars, antlions, lizards, streams, speed_mult=_smult)
             if not a.alive: ants.remove(a)
         for b in beetles[:]:
@@ -5492,24 +7629,31 @@ while True:
                 size_m = math.sqrt(b.max_health / BEETLE_MAX_HEALTH)
                 dead_enemies.append(DeadEnemy(b.pos.x, b.pos.y, "beetle", size_m))
                 beetles.remove(b); alive_beetles -= 1
+                game_stats['enemies_killed'] = game_stats.get('enemies_killed', 0) + 1
         for c in caterpillars[:]:
             c.update(foods)
             if not c.alive:
                 size_m = math.sqrt(c.max_health / CATERPILLAR_MAX_HEALTH)
                 dead_enemies.append(DeadEnemy(c.pos.x, c.pos.y, "caterpillar", size_m))
                 caterpillars.remove(c); alive_caterpillars -= 1
+                game_stats['enemies_killed'] = game_stats.get('enemies_killed', 0) + 1
         for l in antlions[:]:
             l.update(ants, game_stats)
-            if not l.alive: antlions.remove(l); alive_antlions -= 1
+            if not l.alive:
+                antlions.remove(l); alive_antlions -= 1
+                game_stats['enemies_killed'] = game_stats.get('enemies_killed', 0) + 1
         for lz in lizards[:]:
             lz.update(ants, game_stats)
             if not lz.alive:
                 size_m = math.sqrt(lz.max_health / LIZARD_MAX_HEALTH)
                 dead_enemies.append(DeadEnemy(lz.pos.x, lz.pos.y, "lizard", size_m))
                 lizards.remove(lz); alive_lizards -= 1
+                game_stats['enemies_killed'] = game_stats.get('enemies_killed', 0) + 1
 
-        if not fast_graphics and active_pheromone_cells:
-            ev = math.sqrt(evap_rate)
+        # Pheromones simulate in both modes (only drawing is skipped in fast graphics).
+        # Fast graphics evaporates every other frame at the equivalent 2-frame rate.
+        if active_pheromone_cells and (not fast_graphics or pygame._frame_counter % 2 == 0):
+            ev = evap_rate if fast_graphics else math.sqrt(evap_rate)
             dead_cells = []
             for (gx, gy) in active_pheromone_cells:
                 v = pheromone_grid[gx][gy] * ev
@@ -5520,12 +7664,13 @@ while True:
                     dead_cells.append((gx, gy))
             for cell in dead_cells:
                 active_pheromone_cells.discard(cell)
-            # Hard cap: purge weakest cells if count exceeds limit
+            # Over the cap: drop just the weakest excess cells (nsmallest with a small
+            # count is much cheaper than sorting all 8000 cells every frame).
             _PHERO_CAP = 8000
             if len(active_pheromone_cells) > _PHERO_CAP:
-                _sorted_cells = sorted(active_pheromone_cells,
-                                       key=lambda c: pheromone_grid[c[0]][c[1]])
-                for _pc in _sorted_cells[:len(active_pheromone_cells) - _PHERO_CAP]:
+                _n_trim = len(active_pheromone_cells) - _PHERO_CAP
+                for _pc in heapq.nsmallest(_n_trim, active_pheromone_cells,
+                                           key=lambda c: pheromone_grid[c[0]][c[1]]):
                     pheromone_grid[_pc[0]][_pc[1]] = 0.0
                     active_pheromone_cells.discard(_pc)
 
@@ -5533,25 +7678,31 @@ while True:
         for _dead_ah in anthills[:]:
             if _dead_ah.health <= 0:
                 anthills.remove(_dead_ah)
+                colony_names.pop(id(_dead_ah), None)      # ids get reused: don't pass the name on
+                if _naming_anthill is _dead_ah:
+                    colony_naming_mode = False; _naming_anthill = None
                 if len(anthills) == 0:
                     # Last anthill destroyed — game over
                     game_over = True
                     play_sound(sfx_game_over)
-                    _diff_lbl = "Beginner" if difficulty_speed==0.8 else ("Hard" if difficulty_speed==1.8 else ("Extreme" if difficulty_speed==2.7 else "Normal"))
                     _music_queue = [TRACK_BASE]; _music_q_idx = 0
                     try:
                         if music_enabled: _load_track(TRACK_BASE)
                     except Exception: pass
                 else:
                     # Still have other anthills — convert this one to an enemy anthill
+                    # (if it was a captured one, the new enemy anthill replaces the old mound)
+                    enemy_anthills[:] = [e for e in enemy_anthills
+                                         if e.alive or e.pos.distance_to(_dead_ah.pos) >= 40]
                     _new_eh = EnemyAnthill()
                     _new_eh.pos = pygame.Vector2(_dead_ah.pos)
-                    _new_eh._surf = _new_eh._build_surface()
+                    _new_eh._surf = _new_eh._build_surface().convert_alpha()
                     _new_eh.health = ENEMY_ANTHILL_MAX_HEALTH  # starts at full health
                     for _ in range(3):
                         enemy_ants.append(EnemyAnt(_dead_ah.pos.x, _dead_ah.pos.y, _new_eh.pos))
                     enemy_anthills.append(_new_eh)
-                    play_sound(sfx_game_over)  # dramatic sting
+                    play_sound(sfx_hill_lost)  # collapse + sinking line
+                    _push_event("An anthill was lost to the enemy!", (255, 80, 80))
         if len(anthills) > 0 and len(ants) == 0 and not game_over:
             game_over = True
             play_sound(sfx_game_over)
@@ -5570,26 +7721,29 @@ while True:
     _on_toolbar = toolbar_rect.collidepoint(_mx, _my)
     # Arrow key and edge scrolling work even when paused
     if not choosing_difficulty and not dev_mode_screen and not game_over:
-        if _keys[pygame.K_LEFT]:               cam_x -= CAM_SPEED * 2.4
+        if _keys[pygame.K_LEFT]:               cam_x -= CAM_KEY_SPEED
         elif edge_scroll_enabled and _mx < CAM_MARGIN and not _on_toolbar:                cam_x -= CAM_SPEED
-        if _keys[pygame.K_RIGHT]:              cam_x += CAM_SPEED * 2.4
+        if _keys[pygame.K_RIGHT]:              cam_x += CAM_KEY_SPEED
         elif edge_scroll_enabled and _mx > SCREEN_WIDTH - CAM_MARGIN and not _on_toolbar: cam_x += CAM_SPEED
-        if _keys[pygame.K_UP]:                 cam_y -= CAM_SPEED * 2.4
+        if _keys[pygame.K_UP]:                 cam_y -= CAM_KEY_SPEED
         elif edge_scroll_enabled and _my < CAM_MARGIN and not _on_toolbar:                cam_y -= CAM_SPEED
-        if _keys[pygame.K_DOWN]:               cam_y += CAM_SPEED * 2.4
+        if _keys[pygame.K_DOWN]:               cam_y += CAM_KEY_SPEED
         elif edge_scroll_enabled and _my > PLAY_H - CAM_MARGIN and not _on_toolbar:       cam_y += CAM_SPEED
     cam_x = max(0.0, min(MAP_W - SCREEN_WIDTH, cam_x))
     cam_y = max(0.0, min(MAP_H - PLAY_H, cam_y))
     _cxi, _cyi = int(cam_x), int(cam_y)  # integer camera for drawing
 
-    screen.blit(TERRAIN_SURF, (-_cxi, -_cyi))
+    if _roads_key is None or _roads_key[0] != ROADS_ENABLED or \
+            _roads_key[1] != tuple(sorted((float(h.pos.x), float(h.pos.y)) for h in anthills)):
+        _rebuild_roads(anthills)   # anthill set changed (placed, captured, lost) or toggle flipped
+    screen.blit(_terrain_draw, (-_cxi, -_cyi))
     if STREAMS_ENABLED:
         for s in streams: s.draw(screen)
     if not fast_graphics:
         draw_pheromones(screen)
-    
+
     for l in antlions:      l.draw(screen)
-    
+
     for de in dead_enemies[:]:
         if not game_over and not game_paused:
             if not fast_graphics or pygame._frame_counter % 2 == 0:
@@ -5601,7 +7755,7 @@ while True:
         _dex = de.pos.x - cam_x; _dey = de.pos.y - cam_y
         if -30 <= _dex <= SCREEN_WIDTH+30 and -30 <= _dey <= PLAY_H+30:
             de.draw(screen)
-    
+
     # Build set of farm food items so they aren't drawn twice (farm draws them above mound)
     _farm_food_ids = {id(ff) for af in aphid_farms for ff in af.farm_foods} if aphid_farms else set()
     for f in foods:
@@ -5623,47 +7777,102 @@ while True:
             _excl_cy = int(_pah.pos.y - cam_y)
             pygame.draw.circle(_excl_surf, (80, 80, 80, 90), (_excl_cx, _excl_cy), 100)
             pygame.draw.circle(_excl_surf, (180, 80, 80, 120), (_excl_cx, _excl_cy), 100, 2)
+        for _eah in enemy_anthills:      # enemy anthills and defeated mounds
+            _ecx, _ecy = int(_eah.pos.x - cam_x), int(_eah.pos.y - cam_y)
+            pygame.draw.circle(_excl_surf, (80, 80, 80, 90), (_ecx, _ecy), 100)
+            pygame.draw.circle(_excl_surf, (180, 80, 80, 120), (_ecx, _ecy), 100, 2)
+        for _ef in aphid_farms:          # existing farms: no overlapping
+            _efx, _efy = int(_ef.pos.x - cam_x), int(_ef.pos.y - cam_y)
+            pygame.draw.circle(_excl_surf, (80, 80, 80, 90), (_efx, _efy), APHID_FARM_MIN_SPACING)
+            pygame.draw.circle(_excl_surf, (180, 80, 80, 120), (_efx, _efy), APHID_FARM_MIN_SPACING, 2)
         screen.blit(_excl_surf, (0, 0))
         # Cursor preview: green if valid, red if too close to anthill
-        _af_ok = not toolbar_rect.collidepoint(_mpos) and (not anthills or all(
-            math.hypot(_wmpx - _pah.pos.x, _wmpy - _pah.pos.y) > 100 for _pah in anthills))
+        _af_ok = not toolbar_rect.collidepoint(_mpos) and _aphid_spot_ok(_wmpx, _wmpy)
         _prev_col = (80, 200, 80, 160) if _af_ok else (200, 60, 60, 160)
         _prev_surf = pygame.Surface((SCREEN_WIDTH, PLAY_H), pygame.SRCALPHA)
         pygame.draw.circle(_prev_surf, _prev_col, _mpos, APHID_FARM_RADIUS + 4)
         pygame.draw.circle(_prev_surf, (*_prev_col[:3], 220), _mpos, APHID_FARM_RADIUS + 4, 2)
         screen.blit(_prev_surf, (0, 0))
     for lf in leaves:  lf.draw(screen)
-    # Rally point visual — pulsing ring on the map
-    if rally_point is not None:
-        _rx = int(rally_point[0] - cam_x)
-        _ry = int(rally_point[1] - cam_y)
-        _rp = int(180 + 60 * math.sin(pygame.time.get_ticks() * 0.008))
-        pygame.draw.circle(screen, (220, 120, 0, 180), (_rx, _ry), 22, 3)
-        pygame.draw.circle(screen, (_rp, _rp//2, 0), (_rx, _ry), 8)
-        _rally_lbl_txt = "HUNT" if rally_target_enemy is not None else "RALLY"
-        _rally_lbl_col = (255, 80, 80) if rally_target_enemy is not None else (255, 180, 0)
-        if not hasattr(pygame, "_rally_lbl_cache") or pygame._rally_lbl_cache[0] != _rally_lbl_txt:
-            pygame._rally_lbl_cache = (_rally_lbl_txt, font_small.render(_rally_lbl_txt, True, _rally_lbl_col))
-        _rl = pygame._rally_lbl_cache[1]
-        screen.blit(_rl, (_rx - _rl.get_width()//2, _ry - 34))
+    # Rally markers. Siege: rotating magenta ring; defence: rotating cyan ring;
+    # rally/hunt: plain ring (orange / red) with a time-left bar. Every rally has a small circled x
+    # badge next to it; clicking the badge cancels that rally.
+    _rally_click_spots = []
+    _tk = pygame.time.get_ticks()
+    _sp = 0.5 + 0.5 * math.sin(_tk * 0.006)
+    for _r in rallies:
+        if _r.kind in ("siege", "defend"):
+            _sx = _r.target.pos.x - cam_x
+            _sy = _r.target.pos.y - cam_y
+            if _r.kind == "siege":
+                _SRX = 74 + 4 * _sp; _rcol = (255, int(60 + 60 * _sp), 200); _rdark = (40, 0, 30); _rot = _tk * 0.0012
+            else:
+                _SRX = 78 + 4 * _sp; _rcol = (int(80 + 60 * _sp), 220, 255); _rdark = (0, 30, 50); _rot = -_tk * 0.0012
+            _SRY = _SRX * 0.86
+            for _di in range(12):
+                _a0 = _rot + _di * math.tau / 12
+                _dash = [(_sx + math.cos(_a0 + j * 0.06) * _SRX, _sy + math.sin(_a0 + j * 0.06) * _SRY)
+                         for j in range(5)]
+                pygame.draw.lines(screen, _rdark, False, _dash, 7)
+                pygame.draw.lines(screen, _rcol, False, _dash, 4)
+            _bx_, _by_ = int(_sx + _SRX * 0.72), int(_sy - _SRY * 0.72)   # cancel badge
+            pygame.draw.circle(screen, _rdark, (_bx_, _by_), 10)
+            pygame.draw.circle(screen, _rcol, (_bx_, _by_), 10, 2)
+            pygame.draw.line(screen, (255, 255, 255), (_bx_ - 4, _by_ - 4), (_bx_ + 4, _by_ + 4), 2)
+            pygame.draw.line(screen, (255, 255, 255), (_bx_ - 4, _by_ + 4), (_bx_ + 4, _by_ - 4), 2)
+            _rally_click_spots.append((_bx_, _by_, 14, _r))
+        else:
+            _rx = int(_r.point[0] - cam_x)
+            _ry = int(_r.point[1] - cam_y)
+            # Plain ring (orange = rally, red = hunt), no centre dot or label
+            _rally_lbl_col = (255, 80, 80) if _r.kind == "hunt" else (255, 180, 0)
+            pygame.draw.circle(screen, (220, 50, 40) if _r.kind == "hunt" else (220, 120, 0), (_rx, _ry), 22, 3)
+            if _r.timer is not None:      # time left as a bar under the ring
+                _marker_bar(screen, _rx, _ry + 28, _r.timer / RALLY_DURATION, _rally_lbl_col)
+            _bx_, _by_ = _rx + 28, _ry - 16                               # cancel badge
+            pygame.draw.circle(screen, (40, 20, 0), (_bx_, _by_), 8)
+            pygame.draw.circle(screen, _rally_lbl_col, (_bx_, _by_), 8, 2)
+            pygame.draw.line(screen, (255, 255, 255), (_bx_ - 3, _by_ - 3), (_bx_ + 3, _by_ + 3), 2)
+            pygame.draw.line(screen, (255, 255, 255), (_bx_ - 3, _by_ + 3), (_bx_ + 3, _by_ - 3), 2)
+            _rally_click_spots.append((_bx_, _by_, 12, _r))
+    if _dev_queen_mode:
+        if not (dev_mode_active and anthills and enemy_anthills):
+            _dev_queen_mode = False
+        else:
+            _dqp = int(180 + 70 * math.sin(pygame.time.get_ticks() * 0.008))
+            for _dq_eh in enemy_anthills:
+                pygame.draw.circle(screen, (_dqp, _dqp * 4 // 5, 40),
+                                   (int(_dq_eh.pos.x - cam_x), int(_dq_eh.pos.y - cam_y)), 46, 3)
+    if build_mode_queen:
+        if not (anthills and _queen_targets() and game_stats['food'] >= QUEEN_COST) or game_over:
+            build_mode_queen = False  # nothing left to target / can't afford
+        else:
+            _qp = int(180 + 70 * math.sin(pygame.time.get_ticks() * 0.008))
+            for _qt_eh in _queen_targets():
+                _qx, _qy = int(_qt_eh.pos.x - cam_x), int(_qt_eh.pos.y - cam_y)
+                pygame.draw.circle(screen, (_qp, _qp * 4 // 5, 40), (_qx, _qy), 46, 3)
+            _bql = font_small.render("Click a defeated anthill to send your queen there (click Queen again to cancel)",
+                                     True, (255, 220, 80))
+            screen.blit(_bql, (SCREEN_WIDTH//2 - _bql.get_width()//2, PLAY_H - 30))
     if build_mode_rally:
-        _brl = font_small.render("Click map to set rally point, or click an enemy to hunt it", True, (255, 200, 80))
+        _brl = font_small.render("Click map to rally, an enemy to hunt it, an enemy anthill to siege it, or your own anthill to defend it", True, (255, 200, 80))
         screen.blit(_brl, (SCREEN_WIDTH//2 - _brl.get_width()//2, PLAY_H - 30))
     if build_mode_forage:
         _bfl = font_small.render("Click to call foragers here", True, (100, 255, 120))
         screen.blit(_bfl, (SCREEN_WIDTH//2 - _bfl.get_width()//2, PLAY_H - 30))
-    # Forage beacon — same style as rally beacon, green colour
-    _forage_active = forage_point is not None and forage_cooldown > 0
-    if _forage_active and forage_point is not None:
+    # Forage beacon — same style as rally beacon, green colour, with a time-left bar
+    # and a circled x badge that cancels it
+    if forage_point is not None and forage_timer > 0:
         _fbx = int(forage_point[0] - cam_x)
         _fby = int(forage_point[1] - cam_y)
-        _fbp = int(180 + 60 * math.sin(pygame.time.get_ticks() * 0.008))
-        pygame.draw.circle(screen, (0, 180, 40), (_fbx, _fby), 22, 3)
-        pygame.draw.circle(screen, (0, _fbp, 40), (_fbx, _fby), 8)
-        if not hasattr(pygame, "_forage_lbl"):
-            pygame._forage_lbl = font_small.render("FORAGE", True, (80, 255, 120))
-        _fbl = pygame._forage_lbl
-        screen.blit(_fbl, (_fbx - _fbl.get_width()//2, _fby - 34))
+        pygame.draw.circle(screen, (0, 180, 40), (_fbx, _fby), 22, 3)     # plain ring, no centre dot or label
+        _marker_bar(screen, _fbx, _fby + 28, forage_timer / FORAGE_DURATION, (80, 255, 120))
+        _bx_, _by_ = _fbx + 28, _fby - 16
+        pygame.draw.circle(screen, (0, 35, 10), (_bx_, _by_), 8)
+        pygame.draw.circle(screen, (80, 255, 120), (_bx_, _by_), 8, 2)
+        pygame.draw.line(screen, (255, 255, 255), (_bx_ - 3, _by_ - 3), (_bx_ + 3, _by_ + 3), 2)
+        pygame.draw.line(screen, (255, 255, 255), (_bx_ - 3, _by_ + 3), (_bx_ + 3, _by_ - 3), 2)
+        _rally_click_spots.append((_bx_, _by_, 12, "forage"))
     # Highlight selected leaf and leaves being fetched
     _pulse = int(180 + 60 * math.sin(pygame.time.get_ticks() * 0.010))
     if selected_leaf is not None and selected_leaf in leaves:
@@ -5678,10 +7887,6 @@ while True:
                                    (int(_tgt.x - cam_x), int(_tgt.y - cam_y)), LEAF_RADIUS + 5, 2)
                 pygame.draw.circle(screen, (200, 255, 200),
                                    (int(_tgt.x - cam_x), int(_tgt.y - cam_y)), LEAF_RADIUS + 7, 1)
-        # Tooltip (disabled for now — re-enable for beginner mode tips later):
-        # _hint = "Click a leaf to pick up" if leaf_cutter_mode == "pick_leaf" else "Click to place leaf (or anthill to deliver)"
-        # _hs = font_small.render(_hint, True, (180, 255, 180))
-        # screen.blit(_hs, (int(_slc.pos.x) - _hs.get_width()//2, int(_slc.pos.y) - 28))
     for _eh in enemy_anthills: _eh.draw(screen)
     for h in anthills: h.draw(screen)
     for _qa in queen_ants: _qa.draw(screen)
@@ -5723,7 +7928,7 @@ while True:
     # State Overlays
     # ------------------
 
-    # --- Difficulty selection screen (shown at start and after reset) ---
+    # --- Developer Mode setup screen ---
     if dev_mode_screen:
         screen.blit(_pause_overlay, (0, 0))
         title = font_huge.render("Developer Mode", True, (180, 255, 180))
@@ -5777,6 +7982,7 @@ while True:
         screen.blit(_eah_dev_lbl, (_eah_rect_dev.centerx - _eah_dev_lbl.get_width()//2,
                                    _eah_rect_dev.centery - _eah_dev_lbl.get_height()//2))
 
+    # --- Difficulty selection screen (shown at start and after reset) ---
     elif choosing_difficulty:
         screen.blit(_pause_overlay, (0, 0))  # reuse pause overlay for difficulty screen bg
 
@@ -5805,18 +8011,27 @@ while True:
             screen.blit(desc_surf, (btn_rect.centerx - desc_surf.get_width()//2,
                                     btn_rect.centery + 2))
 
-        # Enemy anthill toggle button
-        _eah_rect = pygame.Rect(cx_d - 160, 660, 320, 40)
-        _eah_hover = _eah_rect.collidepoint(mp)
-        _eah_on = enemy_anthill_enabled
-        _eah_col = (160, 60, 160) if _eah_on else (70, 70, 70)
-        if _eah_hover: _eah_col = tuple(min(255,c+30) for c in _eah_col)
-        pygame.draw.rect(screen, _eah_col, _eah_rect, border_radius=8)
-        pygame.draw.rect(screen, (200, 180, 200) if _eah_on else (160,160,160), _eah_rect, 2, border_radius=8)
-        _eah_lbl = font_small.render(
-            f"Enemy Anthill: {'On' if _eah_on else 'Off'}", True, (255, 255, 255))
-        screen.blit(_eah_lbl, (_eah_rect.centerx - _eah_lbl.get_width()//2,
-                               _eah_rect.centery - _eah_lbl.get_height()//2))
+        # Enemy anthill toggle button (hidden; see SHOW_HOME_ENEMY_ANTHILL_TOGGLE)
+        if SHOW_HOME_ENEMY_ANTHILL_TOGGLE:
+            _eah_rect = pygame.Rect(cx_d - 160, 660, 320, 40)
+            _eah_hover = _eah_rect.collidepoint(mp)
+            _eah_on = enemy_anthill_enabled
+            _eah_col = (160, 60, 160) if _eah_on else (70, 70, 70)
+            if _eah_hover: _eah_col = tuple(min(255,c+30) for c in _eah_col)
+            pygame.draw.rect(screen, _eah_col, _eah_rect, border_radius=8)
+            pygame.draw.rect(screen, (200, 180, 200) if _eah_on else (160,160,160), _eah_rect, 2, border_radius=8)
+            _eah_lbl = font_small.render(
+                f"Enemy Anthill: {'On' if _eah_on else 'Off'}", True, (255, 255, 255))
+            screen.blit(_eah_lbl, (_eah_rect.centerx - _eah_lbl.get_width()//2,
+                                   _eah_rect.centery - _eah_lbl.get_height()//2))
+
+        # Full screen button — left of About
+        _fs_btn = pygame.Rect(SCREEN_WIDTH - 250, PLAY_H - 50, 120, 34)
+        _fs_col = (80, 100, 130) if not _fs_btn.collidepoint(mp) else (110, 140, 180)
+        pygame.draw.rect(screen, _fs_col, _fs_btn, border_radius=6)
+        pygame.draw.rect(screen, (180, 200, 220), _fs_btn, 1, border_radius=6)
+        _fs_lbl = font_small.render("Windowed" if is_fullscreen else "Full Screen", True, (255, 255, 255))
+        screen.blit(_fs_lbl, (_fs_btn.centerx - _fs_lbl.get_width()//2, _fs_btn.centery - _fs_lbl.get_height()//2))
 
         # About button — lower right corner
         _about_btn = pygame.Rect(SCREEN_WIDTH - 120, PLAY_H - 50, 100, 34)
@@ -5847,22 +8062,26 @@ while True:
             pygame.draw.line(screen, (80, 110, 150), (_ov_x + 10, _ov_y + 44), (_ov_x + _ov_w - 10, _ov_y + 44))
             # Clipping region for scrollable text
             _txt_area = pygame.Rect(_ov_x + 16, _ov_y + 50, _ov_w - 32, _ov_h - 60)
-            _readme_lines = [
+            _readme_lines = [   # kept in step with README.txt
                 '================================================================',
                 '  BELLIGERANT -- README',
                 '================================================================',
                 '',
                 'ATTRIBUTION',
                 '--------------',
-                '11 April 2026',
+                '22 December 2026',
                 'This game was developed by Daniel Graves (danielrgraves@gmail.com)',
                 'and Beth Moore-Graves.',
                 'We used AI to help develop the game.',
-                'Thank you Claude (Anthropic; model= Sonnet 4.6, paid Pro plan), Gemini (Google; model= 3 Pro, paid plan), and Suno (Suno; paid Pro plan).',
+                'Thank you Claude (Anthropic; models= Sonnet 4.6, Opus 5.5 Medium and',
+                'Opus 5.6 Medium, paid Pro plan), Gemini (Google; model= 3 Pro, paid',
+                'plan), and Suno (Suno; paid Pro plan).',
                 'The goal is to distribute the game as Free and Open-Source.',
                 'Feel free to modify and expand the game, but keep it in the',
                 'Free and Open-Source spirit.',
                 'The game is distributed under the MIT License (see license.txt).',
+                'Get the latest version on GitHub:',
+                '  https://github.com/danielrussellgraves/BelligerAnt',
                 '',
                 '================================================================',
                 '  HOW TO INSTALL AND LAUNCH (Mac)',
@@ -5870,23 +8089,46 @@ while True:
                 '',
                 'STEP 1 -- Install Python',
                 '------------------------',
-                "If you don't already have Python 3 installed, download it from:",
-                '  https://www.python.org/downloads/',
+                "If you don't already have it, download Python 3.13 (macOS",
+                'installer) from:',
+                '  https://www.python.org/downloads/macos/',
+                "Python 3.9 to 3.13 all work. Pygame can't be installed the normal",
+                'way on Python 3.14 or newer yet -- see Step 2 if that is what you',
+                'have.',
                 '',
                 'STEP 2 -- Install pygame',
                 '------------------------',
                 'Open Terminal (search "Terminal" in Spotlight) and run:',
-                '  pip3 install pygame',
+                '  python3 -m pip install pygame',
+                'On Python 3.14 or newer, run this instead (pygame-ce is a',
+                'compatible version of pygame; install one or the other, not both):',
+                '  python3 -m pip install pygame-ce',
+                'To see which Python you have, run:  python3 --version',
                 '',
                 'STEP 3 -- Make play.command double-clickable (one time only)',
                 '------------------------------------------------------------',
-                '  1. Open Terminal',
-                '  2. Run this command (drag play.command into Terminal for path):',
-                '       chmod +x',
-                '  3. Then run:',
-                '       xattr -d com.apple.quarantine',
-                '  4. If macOS shows a security warning, right-click play.command',
-                '     -> Open -> Open to dismiss it permanently.',
+                '  1. Open Terminal (search "Terminal" in Spotlight).',
+                '  2. Type or paste:   chmod +x',
+                '     then press the SPACE bar once (there must be a space',
+                '     after the x).',
+                '  3. Drag the play.command file from its folder in Finder into',
+                '     the Terminal window. Its full path is typed in for you.',
+                '     The line now looks something like:',
+                '       chmod +x /Users/you/Downloads/BelligerAnt/play.command',
+                '  4. Press Enter.',
+                '  5. Type or paste:   xattr -d com.apple.quarantine',
+                '     then press the SPACE bar once.',
+                '  6. Drag play.command into the Terminal window again.',
+                '     The line now looks something like:',
+                '       xattr -d com.apple.quarantine /Users/you/.../play.command',
+                '  7. Press Enter. (If it says "No such xattr", that is fine --',
+                '     the file was never quarantined.)',
+                '  8. Now you can double-click the play.command icon in Finder',
+                '     and the game should open.',
+                '  9. If macOS still blocks it, open System Settings -> Privacy &',
+                '     Security, scroll down to Security and click Open Anyway.',
+                '     (On macOS 14 or older you can also right-click play.command',
+                '     and choose Open.)',
                 '',
                 'STEP 4 -- Launch the game',
                 '-------------------------',
@@ -5901,8 +8143,8 @@ while True:
                 '================================================================',
                 '  FILES',
                 '================================================================',
-                '  main.py                           -- the game',
-                '  play.command                      -- launch script (Mac)',
+                '  main.py                     -- the game',
+                '  play.command                -- launch script (Mac)',
                 '  main_ant_theme.mp3          -- background music (base)',
                 '  variation_main_theme_1.mp3  -- background music (base variation 1)',
                 '  variation_main_theme_2.mp3  -- background music (base variation 2)',
@@ -5910,8 +8152,14 @@ while True:
                 '  Ant_Hill_Panic_2.mp3        -- background music (enemies, alternate)',
                 '  Lizard_Theme.mp3            -- background music (lizard)',
                 '  Junco_theme.mp3             -- background music (bird visit)',
-                '  README.txt                        -- this file',
-                '  license.txt                       -- MIT License',
+                '  README.txt                  -- this file',
+                '  license.txt                 -- MIT License',
+                '',
+                'The game also writes these files:',
+                '  ~/.belligerant_settings.json -- your saved settings',
+                '  ~/.belligerant_records.json  -- best run on each difficulty',
+                '  belligerant_crash.log        -- only if the game crashes',
+                '                                  (in the game folder)',
                 '',
                 '================================================================',
                 '',
@@ -5927,65 +8175,164 @@ while True:
                 'tree to branch into specialised roles like Fire Ants, Soldiers,',
                 'Undertakers, Scavengers, Leaf-Cutters, Aphid Farmers, and more.',
                 '',
-                'Enemies include Beetles, Caterpillars, and the fearsome Lizard',
-                'boss. The Enemy Anthill option (on by default) adds a rival ant',
-                'colony to the map. Late in the game, large junco birds may visit',
-                'to help clean the field of dead enemies.',
+                'Enemies include Beetles, Caterpillars, the fearsome Lizard',
+                'boss, rival enemy ant colonies that appear as the threat grows,',
+                'and, very late in the game, Antlions. Large junco birds may also',
+                'visit in the later game and clean up the dead.',
                 '',
-                'Your colony survives as long as you have at least one ant alive',
-                'and one anthill standing. If your last anthill is destroyed by',
-                'enemy ants, the game ends immediately. Survive as long as',
-                'possible and aim for a high score!',
+                'Every game the map looks a little different, with irregular',
+                'sandy patches breaking up the grass (they are just scenery).',
+                '',
+                '',
+                'HOW TO WIN',
+                '----------',
+                'Claim TERRITORY: hold 35% of the map for 60 seconds in a row.',
+                '',
+                '  - Your territory is shown in the top bar (Territory: N%) and',
+                '    shaded on the minimap.',
+                '  - Each anthill claims a circle around it, each highway claims',
+                '    a strip along it, and with 3 or more anthills the land',
+                '    between your outermost anthills counts too.',
+                '  - To grow it: destroy enemy anthills, send Queens to found new',
+                '    nests on their ruins, and let the highways link them up.',
+                '  - Each living enemy anthill inside your territory cuts out a',
+                '    circle covering 10% of the map until you destroy it.',
+                '  - At 35% a TERRITORY panel (top left) fills over 60 seconds.',
+                '    Drop below 35% and it starts again.',
+                '  - When it fills, the Victory screen shows your stats. Choose',
+                '    Accept Victory (records the win and returns to the start',
+                '    screen) or Keep Playing.',
+                '',
+                'You lose when your last anthill is destroyed or all of your ants',
+                'are dead. If you chose Keep Playing and later lose, the end screen',
+                'notes you had already won. Either way, the end screen shows your',
+                'stats and your best score on that difficulty.',
                 '',
                 '',
                 'CONTROLS',
                 '--------',
+                'Starting out',
                 '- Select a difficulty on the launch screen to start',
-                '- Enemy Anthill is ON by default; toggle it on the launch screen',
                 '- Click "About" (lower-right of launch screen) to read this file',
                 '- Click "Hill" to enter build mode, then click the play area',
-                '  to place your anthill (costs 5 food)',
+                '  to place your anthill (costs 5 food). The glowing patch on',
+                '  the minimap marks the richest food area at the start.',
+                '',
+                'Recruiting ants',
                 '- Click "Forager" or press F to spawn forager ants (4 food each)',
                 '- Click "Guard" or press G to spawn guard ants (6 food each)',
                 '- Having 100+ food spawns 2 ants per click/keypress',
                 '- Having 500+ food spawns 5 ants per click/keypress',
                 '- Having 1000+ food spawns 10 ants per click/keypress',
-                '- Click "Rally" (above Guard) to send roughly half your',
-                '  guard-class ants to a target location for 15 seconds',
-                '  (15-second cooldown; button greys out when unavailable)',
-                '- Click "Forage" (above Forager) to send half your foragers',
-                '  to a target location (15-second cooldown)',
+                '- Shift+click Forager or Guard to auto-buy that ant every 3',
+                '  seconds whenever food allows (gold outline); shift+click',
+                '  again to stop',
                 '- Click advancement tree icons to toggle evolution paths on/off',
-                '- Hover over advancement tree icons to see unit descriptions',
-                '- Use the Pheromone Trail sliders to tune ant behaviour',
-                '- Press P or click the Pause button to pause / resume',
-                '- Press M to toggle music on/off',
-                '- SFX and Music can be toggled on/off independently',
+                '  (green = on, red = off); hover to see unit descriptions',
+                '',
+                'Rally (button above Guard)',
+                '- Click Rally, then click a target. Roughly half your free',
+                '  guard-class ants answer:',
+                '  - Open ground: guards gather there for 30 seconds',
+                '  - On or near an enemy creature: guards hunt it until it dies',
+                '    (red ring)',
+                '  - An enemy anthill: siege -- guards attack it until it falls',
+                '    (magenta ring)',
+                '  - One of your anthills: defend -- guards patrol around it',
+                '    until it has been safe for 10 seconds',
+                '- Rallies and hunts keep pulling in free guards within a short',
+                '  range every few seconds; sieges and defences recruit from',
+                '  much farther away',
+                '- Rally charges stack up to 3. The Rally button turns a deeper',
+                '  blue the more charges are ready; each charge refills in 30',
+                '  seconds. Up to 3 rallies can be active at once.',
+                '- Click the small circled x next to a rally marker or ring to',
+                '  call that order off. Right-click calls off your newest rally',
+                '  (or cancels placement, if you are placing something).',
+                '',
+                'Forage (button above Forager)',
+                '- Click Forage, then click the map: half your foragers head',
+                '  there for 30 seconds (15-second cooldown). Free foragers that',
+                '  come within a short range keep joining while it is up.',
+                '- Click the small circled x by the green marker to cancel it.',
+                '',
+                'Fighting',
+                '- Guards near an anthill under attack rush to defend it',
+                '- Enemy ants are tough -- one guard alone loses. A guard that',
+                '  engages an enemy ant calls free guards nearby to swarm it,',
+                '  so keep your guards together.',
+                '',
+                'Leaves',
                 '- Click a leaf on the map to send a Leaf-Cutter ant to fetch it',
                 '  (keep clicking different leaves to queue multiple retrievals)',
-                '- Click a carrying ant to instruct it to place or deliver the leaf',
+                '- Click a carrying ant to tell it where to place the leaf',
+                '- Bring Leaves Home (toggle button): when on, a Leaf-Cutter',
+                '  carries each leaf you send it for straight back to the anthill',
+                '  instead of waiting for you to say where to put it',
+                '',
+                'Game and settings',
+                '- Press P or click the Pause button to pause / resume; the',
+                '  pause screen shows a quick list of controls',
+                '- Press M to toggle music on/off; SFX and Music can be toggled',
+                '  independently with their buttons',
+                '- Esc cancels Hill/Rally/Forage/Queen/Aphid Farm placement,',
+                '  closes About, and leaves full screen',
+                '- Use the Pheromone Trail sliders to tune how foragers follow',
+                '  scent trails',
+                '- Your settings (SFX, Music, Edge Scroll, graphics mode, full',
+                '  screen and the pheromone sliders) are remembered next time',
+                '',
+                'On-screen information (top left)',
+                '- GRACE PERIOD bar: starts when you place your first anthill;',
+                '  enemies start coming once it is full',
+                '- ENEMY ANTHILL / LIZARD INCOMING bar: fills over the last 10',
+                '  seconds before one arrives',
+                '- Anthill under attack alerts, siege progress (click a siege',
+                '  panel to jump to it) and the territory hold',
+                '- Short messages about what is happening in your colony',
+                '- Rally and forage markers show a small bar of their time left',
+                '',
                 '',
                 'MAP & CAMERA',
                 '------------',
                 'The map is larger than the screen. Scroll to explore:',
                 '- Use the arrow keys (fast scrolling)',
-                '- Move the mouse to the screen edge (if Edge Scroll is enabled)',
+                '- Press Tab to jump between your anthills',
                 '- Click and drag the minimap (top-right corner) to jump anywhere',
-                '- The minimap shows your ants, enemies, anthill, rally point,',
-                '  and the enemy anthill when that feature is enabled',
-                '- Toggle edge scrolling on/off with the Edge Scroll toolbar button',
+                '- Move the mouse to the screen edge (if Edge Scroll is enabled',
+                '  with the Edge Scroll toolbar button)',
+                '- When an anthill off screen is attacked, a red arrow appears at',
+                '  the screen edge; click it to jump there',
+                '- The minimap shows your ants, enemies, anthills, rallies,',
+                '  enemy anthills and your territory',
+                '- Full screen: Cmd+Ctrl+F (or F11, or Option+Enter), the green',
+                '  window button, or the Full Screen button on the start screen;',
+                '  Esc returns to a window',
+                '',
+                '',
+                'GRAPHICS',
+                '--------',
+                '- Best Graphics draws everything in full detail',
+                '- Fast Graphics draws simpler ants and skips the scent trails,',
+                '  and updates ants in turn to keep big colonies smooth. The',
+                '  game plays the same either way.',
+                '- If the frame rate stays low for a while in a big game, the',
+                '  game offers to switch to Fast Graphics (at most twice a game)',
                 '',
                 '',
                 'DIFFICULTY',
                 '----------',
-                '- Beginner  -- slower threat progression; includes helpful tips',
-                '- Normal    -- standard threat progression',
-                '- Hard      -- faster threat progression',
-                '- Extreme   -- very fast threat progression',
+                '- Beginner  -- slower threat progression, a 3-minute grace period,',
+                '               30 food instead of 5 to start with, and tips',
+                '               that walk you through the game',
+                '- Normal    -- standard threat progression, 45-second grace period',
+                '- Hard      -- faster threat progression, 34-second grace period',
+                '- Extreme   -- very fast threat progression, 34-second grace period',
                 '',
-                'The Enemy Anthill adds significant pressure at all difficulties.',
-                'Your anthill has limited health -- if enemy ants destroy it and',
-                'you have no other anthills, the game is over.',
+                'The threat level rises over time once the grace period ends.',
+                'Beetles and caterpillars come first, then enemy anthills',
+                '(from threat 4.0) and lizards (from threat 5.0). Antlions turn up',
+                'much later, in long games.',
                 '',
                 '',
                 'ANTHILL HEALTH',
@@ -5995,19 +8342,29 @@ while True:
                 '',
                 '  - If you have multiple anthills, the destroyed one converts',
                 '    into a new enemy anthill (at full strength!) and the game',
-                '    continues. Send a Queen to recapture it.',
+                '    continues. Destroy it and send a Queen to recapture it.',
                 '  - If it was your only anthill, the game ends immediately.',
                 '',
+                'The game also ends if every one of your ants dies.',
+                '',
                 'Enemy ants aggressively target your anthill -- keep guards',
-                'near your nest and use the Rally button to intercept attacks.',
+                'near your nest, and Rally on your own anthill to defend it.',
                 '',
                 '',
                 'ADVANCEMENT TREE',
                 '----------------',
                 'Ants evolve after gaining experience (deliveries or kills).',
-                'Advancing costs food. Paths include:',
+                'Advancing costs food. Click an icon in the toolbar to switch a',
+                'role on (green) or off (red).',
                 '',
-                '  Forager -> Scout -> Carrier / Porter / Hauler',
+                'The Scavenger, Leaf-Cutter, Undertaker and Poison Ant branches',
+                'start switched off (so does Scout in Beginner), so turn on the',
+                'ones you want. When several branches are on, your ants split',
+                'between them.',
+                '',
+                'The paths are:',
+                '',
+                '  Forager -> Scout -> Carrier -> Porter -> Hauler',
                 '                   -> Scavenger -> Harvester',
                 '                   -> Leaf-Cutter -> Aphid Farmer',
                 '  Guard   -> Fire Ant -> Soldier -> Major Soldier -> Super Major',
@@ -6018,22 +8375,26 @@ while True:
                 '  Forager      -- collects food from the map',
                 '  Scout        -- faster forager; carries more',
                 '  Carrier      -- heavy hauler; carries a lot of food',
+                '  Porter       -- carries large loads of food',
+                '  Hauler       -- elite food carrier; carries the most',
                 '  Scavenger    -- collects dead enemy bodies for food',
-                '  Leaf-Cutter  -- retrieves fallen leaves; enables Aphid Farm',
-                '  Aphid Farmer -- tends the Aphid Farm for passive food income',
+                '  Harvester    -- faster scavenger; collects dead enemies',
+                '  Leaf-Cutter  -- retrieves fallen leaves; leads to Aphid Farmer',
+                '  Aphid Farmer -- lets you build Aphid Farms and tends them for',
+                '                  passive food income',
                 '  Guard        -- basic fighter',
-                '  Fire Ant     -- stronger fighter with health regeneration',
-                '  Poison Ant   -- weak fighter but releases a massive venom',
-                '                  burst on death -- deadly to large predators',
+                '  Fire Ant     -- tougher, harder-hitting fighter (all fighters',
+                '                  slowly regenerate health)',
                 '  Soldier      -- heavy fighter; high health',
                 '  Major Soldier -- advanced fighter; very high health and damage',
                 "  Super Major  -- elite fighter; the colony's mightiest warrior",
+                '  Poison Ant   -- attacks twice as fast as other fighters and',
+                '                  releases a huge venom burst when it dies,',
+                '                  hurting every enemy nearby -- deadly to large',
+                '                  predators and enemy anthills',
                 '  Undertaker   -- removes dead ant bodies (toxic to living ants)',
                 '  Gravekeeper  -- faster undertaker',
                 '  Necrophorist -- fastest undertaker; keeps the field clear',
-                '  Porter       -- carries large loads of food',
-                '  Hauler       -- elite food carrier; carries the most',
-                '  Harvester    -- faster scavenger; collects dead enemies',
                 '',
                 '',
                 'DEAD ANT TOXICITY',
@@ -6042,34 +8403,55 @@ while True:
                 'ants that walk through the aura take continuous damage. In large',
                 'battles, piles of corpses can become a serious hazard. Invest in',
                 'Undertaker-line ants to remove bodies quickly -- they are immune',
-                'to the toxic aura and carry bodies to a safe drop zone.',
+                'to the toxic aura and carry bodies to a safe drop zone. Bodies',
+                "lying right on top of an anthill don't harm anyone.",
                 '',
                 '',
                 'THE APHID FARM',
                 '--------------',
-                'Unlock the Leaf-Cutter advancement, then collect leaves and',
-                'spend 500 food + 4 leaves to place an Aphid Farm on the map',
-                '(use the button below Forager). The farm passively generates',
-                'food as long as at least one Aphid Farmer is alive.',
+                'Switch on Leaf-Cutter and Aphid Farmer in the advancement tree',
+                'and bring leaves home. Once you have an Aphid Farmer, spend 500',
+                'food + 4 leaves to place an Aphid Farm on the map (use the button',
+                'below Forager). The farm passively generates food as long as at',
+                'least one Aphid Farmer is alive.',
                 '',
-                'When placing, the area within 100px of any anthill is invalid',
-                '(shown as a red-outlined grey zone). Place it in clear ground.',
-                'Auto Leaf Retrieval (toggle button) directs Leaf-Cutters to',
-                'automatically deliver leaves to the anthill for you.',
+                'When placing, the area within 100px of any anthill (yours,',
+                'enemy or a defeated mound) and the space around existing aphid',
+                "farms (farms can't overlap) are invalid, shown as red-outlined",
+                'grey zones. Place it in clear ground.',
+                '',
+                '',
+                'HIGHWAYS',
+                '--------',
+                'Once you have two or more anthills, worn dirt highways link',
+                'them into a branching network:',
+                '  - new anthills branch off the nearest road at a junction',
+                '  - a perimeter road runs around the outside of the colony',
+                '  - diagonal roads cut across large open spaces inside it',
+                '  - a direct road is added where the network would be a long',
+                '    detour',
+                'Your ants travel 2.8x faster on highways and use them whenever',
+                'that gets them somewhere sooner -- rallies, forage trips, food',
+                'carriers heading home (sometimes to a farther anthill), and',
+                'Queens. The network is rebuilt whenever you gain or lose an',
+                'anthill.',
                 '',
                 '',
                 'THE QUEEN ANT',
                 '-------------',
-                'When you destroy an enemy anthill, it becomes capturable.',
-                'Spend 2000 food to send a Queen Ant to the site. She will',
-                'walk across the map and convert it into a second player anthill.',
+                'When you destroy an enemy anthill, its mound can be claimed.',
+                'Click Queen (2000 food), then click the defeated anthill you',
+                'want her to claim (it pulses gold); click Queen again to cancel.',
+                'She walks there, riding your highways when that is quicker,',
+                'and converts it into a new player anthill.',
                 '',
                 '  - The Queen has the same health as a Forager -- she is',
                 '    very vulnerable while walking. Clear the path first!',
                 '  - If she is killed, the site remains available and you',
                 '    can spend 2000 food to send another Queen.',
-                '  - Once converted, new ants spawn from all your anthills.',
-                '  - Ants automatically navigate to their nearest anthill.',
+                '  - Once converted, new ants appear at any of your anthills',
+                '    (picked at random), and the new nest joins your highways and',
+                '    territory.',
                 '',
                 '',
                 'NAME YOUR COLONY',
@@ -6082,22 +8464,130 @@ while True:
                 'MUSIC',
                 '-----',
                 '- Main Ant Theme / Variations 1 & 2 -- rotate during calm play',
-                '- Ant Hill Panic 1 & 2 -- alternate with base tracks when enemies are present',
+                '- Ant Hill Panic 1 & 2 -- alternate with the calm tracks while',
+                '  enemies are present',
                 '- Lizard Theme -- plays when a Lizard is incoming or alive',
                 '- Junco Theme -- plays while a bird is visiting the field',
                 '',
-                'Toggle music on/off with the M key.',
-                'Note: Fn+F8 also works on Mac keyboards.',
+                'Music keeps playing while the game is paused and on the end',
+                'screens. Toggle it on/off with the M key.',
                 '',
                 '',
                 'THE BIRD',
                 '--------',
-                'Late in the game (high threat level) a large dark-eyed junco',
-                'may visit the field. It will:',
-                '  - Eat dead beetles and caterpillars (clears the field)',
-                '  - Eat roughly half of the dead ants on the map',
-                '  - Cause all ants and enemies to flee while it is present',
+                'From threat 5.0, once enough bodies are lying around, a large',
+                'dark-eyed junco may visit the field. It will:',
+                '  - Hop from body to body, eating dead ants, beetles and',
+                '    caterpillars',
+                '  - Scare away nearby ants, beetles, caterpillars and enemy ants',
                 '  - Leave on its own after a short visit',
+                'The bird has unlimited health and cannot be fought. It plays',
+                'its own music track while on the field.',
+                '',
+                '',
+                'THE LIZARD',
+                '----------',
+                'A large lizard appears from threat 5.0. It is a powerful boss',
+                'enemy that:',
+                '  - Moves slowly but deals heavy damage on contact',
+                '  - Eats your ants, beetles and enemy ants',
+                '  - Has a large health pool that grows with the threat level',
+                '  - Is particularly vulnerable to Poison Ant death bursts',
+                '  - Drops a large food reward when killed (collected by',
+                '    Scavengers)',
+                '',
+                'Rally, then click the lizard, to hunt it with many guards at',
+                'once. Multiple lizards can appear at very high threat levels.',
+                '',
+                '',
+                'THE ANTLION',
+                '-----------',
+                'Very late in a long game (about 13 minutes after threat 3.0)',
+                'antlions start digging sandy pits around the map. An antlion:',
+                '  - Stays in its pit, pulling in any of your ants that come close',
+                '    and biting those that reach the middle',
+                '  - Gets tougher and digs a wider pit the higher the threat is',
+                '  - Stays until it is killed, and leaves no body to collect',
+                '',
+                'Rally, then click the pit, to send guards to hunt it.',
+                '',
+                '',
+                'THE ENEMY ANTHILL',
+                '-----------------',
+                'Rival ant colonies appear as the threat grows: the first a',
+                'while after threat 4.0, then more at regular threat steps,',
+                'placed well away from your anthills. A warning bar fills over',
+                'the last 10 seconds before each one arrives.',
+                '',
+                '  - Enemy ants are tough, regenerate health, and aggressively',
+                '    hunt your ants and anthills',
+                '  - Each enemy anthill keeps sending out enemy ants until it',
+                '    is destroyed; the mound remains and can be claimed with a',
+                '    Queen',
+                '  - Enemy ants flee from birds',
+                '  - Dead enemy bodies yield food (collected by Scavengers)',
+                '    -- larger, stronger enemies drop more food',
+                '',
+                'Rally, then click an enemy anthill, to lay siege: your rallied',
+                'guards focus the anthill until it falls (more keep joining from',
+                'far away), while guards near home defend your own anthills.',
+                'Poison Ant death bursts also damage enemy anthills.',
+                '',
+                '',
+                'DEVELOPER MODE',
+                '--------------',
+                'For testing, or just for fun: type  dev  on the launch screen to',
+                'choose your starting food, threat level, difficulty and leaves.',
+                "Developer games don't count toward your best scores. While",
+                'playing one, type a command and press Enter:',
+                '  hill  -- then click the map to place an enemy anthill there',
+                '           (also turns enemy anthills on if they were off)',
+                '  queen -- then click any enemy anthill to send it a free Queen',
+                '  all   -- spawn 5 of every kind of ant',
+                '  road  -- turn the anthill highways on or off',
+                '  horde -- turn a limit on enemy ants on or off (off at the start,',
+                '           so enemy anthills keep spawning without limit)',
+                'You can also click a tree icon for Forager or Guard, or',
+                'double-click any other, to spawn that ant.',
+                '',
+                '',
+                '================================================================',
+                '  THIRD-PARTY LIBRARIES & LICENCES',
+                '================================================================',
+                '',
+                'This game uses the following open-source libraries:',
+                '',
+                'Pygame 2.x (or pygame-ce)',
+                '  Role: Game engine -- display, input, audio, and clock.',
+                '  Licence: GNU Lesser General Public Licence v2.1 (LGPL-2.1)',
+                '  Source: https://www.pygame.org',
+                '',
+                'Python Standard Library (including math, random, array and json)',
+                '  Role: Mathematics, random number generation, memory-efficient',
+                '  arrays, file path handling, and saving settings and records.',
+                '  Licence: Python Software Foundation Licence (PSF-2.0)',
+                '  Source: https://www.python.org',
+                '',
+                'numpy (optional)',
+                '  Role: Speeds up drawing the pheromone trails. The game works',
+                '  the same without it.',
+                '  Licence: BSD 3-Clause',
+                '  Source: https://numpy.org',
+                '  Install (optional): python3 -m pip install numpy',
+                '',
+                'mutagen (optional)',
+                '  Role: Reads the duration of the bird music track so it starts',
+                '  at a random position. Falls back gracefully if not installed.',
+                '  Licence: GNU General Public Licence v2 (GPL-2.0)',
+                '  Source: https://mutagen.readthedocs.io',
+                '  Install (optional): python3 -m pip install mutagen',
+                '',
+                '',
+                'IF THE GAME CRASHES',
+                '-------------------',
+                'The error is saved to belligerant_crash.log in the game folder',
+                '(next to main.py). Please send that file to',
+                'danielrgraves@gmail.com.',
             ]
             _line_h = font_small.get_height() + 2
             _clip_old = screen.get_clip()
@@ -6121,28 +8611,130 @@ while True:
                 pygame.draw.rect(screen, (80, 110, 150), (_ov_x + _ov_w - 10, _sb_y, 6, _sb_h), border_radius=3)
 
 
-    elif game_over:
+    elif game_over or _victory_prompt:
+        # One end screen for both: the victory prompt shows the same stats, with
+        # "Accept Victory" / "Keep Playing" in place of "Play Again".
         screen.blit(_dark_overlay, (0, 0))
-        go_surf    = font_huge.render("Game Over", True, (255, 50, 50))
+        if _victory_prompt:
+            if _victory_preview is None:
+                _victory_preview = _build_summary(save=False)
+            _sm = _victory_preview
+        else:
+            if _summary is None:
+                _summary = _build_summary()
+            _sm = _summary
+        _won = game_won or _victory_prompt
+        _cx = SCREEN_WIDTH // 2
+        go_surf    = (font_huge.render("Victory!", True, (120, 255, 150)) if _won
+                      else font_huge.render("Game Over", True, (255, 50, 50)))
         score_surf = font_huge.render(f"Your score: {game_stats['score']}", True, (255, 200, 100))
-        total_h    = go_surf.get_height() + 20 + score_surf.get_height()
-        top_y      = PLAY_H // 2 - total_h // 2 - 40
-        screen.blit(go_surf,    (SCREEN_WIDTH // 2 - go_surf.get_width()    // 2, top_y))
-        screen.blit(score_surf, (SCREEN_WIDTH // 2 - score_surf.get_width() // 2, top_y + go_surf.get_height() + 20))
-        _play_again_rect = pygame.Rect(SCREEN_WIDTH//2 - 140, PLAY_H//2 + 110, 280, 60)
-        _pa_hover = _play_again_rect.collidepoint(pygame.mouse.get_pos())
-        pygame.draw.rect(screen, (0,160,80) if _pa_hover else (0,120,60), _play_again_rect, border_radius=10)
-        pygame.draw.rect(screen, (255,255,255), _play_again_rect, 2, border_radius=10)
-        _pa_lbl = font_huge.__class__  # reuse font_medium size
-        _pa_surf = font_medium.render("Play Again", True, (255,255,255))
-        screen.blit(_pa_surf, (_play_again_rect.centerx - _pa_surf.get_width()//2,
-                                _play_again_rect.centery - _pa_surf.get_height()//2))
+        _y = 60
+        screen.blit(go_surf, (_cx - go_surf.get_width() // 2, _y)); _y += go_surf.get_height() + 6
+        screen.blit(score_surf, (_cx - score_surf.get_width() // 2, _y)); _y += score_surf.get_height() + 10
+        if _victory_prompt:
+            _won_s = font_medium.render(f"Your colony held {_territory_frac*100:.0f}% of the map for {TERRITORY_HOLD_FRAMES // 60} seconds.",
+                                        True, (230, 240, 230))
+            screen.blit(_won_s, (_cx - _won_s.get_width() // 2, _y)); _y += _won_s.get_height() + 8
+        elif not game_won and _victory_declined and _victory_at_frames is not None:
+            _vm, _vsx = divmod(int(_victory_at_frames / 60), 60)
+            _won_s = font_medium.render(f"...but you had already won this game - victory earned at {_vm}:{_vsx:02d}",
+                                        True, (120, 255, 150))
+            screen.blit(_won_s, (_cx - _won_s.get_width() // 2, _y)); _y += _won_s.get_height() + 8
+        _y += 8
+        _m, _sx = divmod(_sm["secs"], 60)
+        _rows = [("Result", "Victory" if _won else ("Won, then fell" if (_victory_declined and _victory_at_frames is not None) else "Defeat")),
+                 ("Difficulty", _sm["diff"] + ("  (dev)" if _sm["dev"] else "")),
+                 ("Time survived", f"{_m}:{_sx:02d}"),
+                 ("Peak colony size", f"{_sm['peak']} ants"),
+                 ("Food gathered", f"{_sm['food']}"),
+                 ("Enemies defeated", f"{_sm['enemies']}"),
+                 ("Enemy anthills destroyed", f"{_sm['hills_destroyed']}"),
+                 ("Anthills captured", f"{_sm['captured']}"),
+                 ("Peak territory", f"{game_stats.get('peak_territory', 0.0)*100:.0f}% of map"),
+                 ("Ants lost", f"{_sm['lost']}")]
+        _pw, _ph = 460, len(_rows) * 26 + 20
+        _panel = pygame.Surface((_pw, _ph), pygame.SRCALPHA); _panel.fill((20, 20, 20, 190))
+        screen.blit(_panel, (_cx - _pw // 2, _y))
+        pygame.draw.rect(screen, (120, 120, 120), (_cx - _pw // 2, _y, _pw, _ph), 1, border_radius=6)
+        _ry = _y + 10
+        for _lbl, _val in _rows:
+            _ls = font_medium.render(_lbl, True, (200, 200, 200))
+            _vs = font_medium.render(_val, True, (255, 255, 255))
+            screen.blit(_ls, (_cx - _pw // 2 + 20, _ry))
+            screen.blit(_vs, (_cx + _pw // 2 - 20 - _vs.get_width(), _ry))
+            _ry += 26
+        _y += _ph + 12
+        if _sm["dev"]:
+            _bt = "Dev games don't count toward records"; _bc = (170, 170, 170)
+        elif _sm["new_best"]:
+            _bt = f"New best {_sm['diff']} score!"; _bc = (140, 255, 140)
+        elif _sm["best"]:
+            _bm, _bs = divmod(_sm["best"].get("time", 0), 60)
+            _bt = f"Best {_sm['diff']} run: {_sm['best'].get('score', 0)} points, {_bm}:{_bs:02d}"; _bc = (255, 220, 120)
+        else:
+            _bt = ""; _bc = (255, 255, 255)
+        if _bt:
+            _bsurf = font_medium.render(_bt, True, _bc)
+            screen.blit(_bsurf, (_cx - _bsurf.get_width() // 2, _y))
+            _y += _bsurf.get_height()
+        _mpv = pygame.mouse.get_pos()
+        if _victory_prompt:
+            _by0 = min(_y + 16, PLAY_H - 66)
+            _acc = pygame.Rect(_cx - 250, _by0, 230, 56)
+            _kp  = pygame.Rect(_cx + 20,  _by0, 230, 56)
+            for _r3, _t3, _c3 in ((_acc, "Accept Victory", (0, 140, 70)), (_kp, "Keep Playing", (60, 90, 140))):
+                pygame.draw.rect(screen, tuple(min(255, c + 30) for c in _c3) if _r3.collidepoint(_mpv) else _c3, _r3, border_radius=10)
+                pygame.draw.rect(screen, (255, 255, 255), _r3, 2, border_radius=10)
+                _ts3 = font_medium.render(_t3, True, (255, 255, 255))
+                screen.blit(_ts3, (_r3.centerx - _ts3.get_width() // 2, _r3.centery - _ts3.get_height() // 2))
+            _victory_btns = (_acc, _kp)
+        else:
+            PLAY_AGAIN_RECT.top = min(_y + 16, PLAY_H - 66)   # sits just under the summary
+            _play_again_rect = PLAY_AGAIN_RECT
+            _pa_hover = _play_again_rect.collidepoint(_mpv)
+            pygame.draw.rect(screen, (0,160,80) if _pa_hover else (0,120,60), _play_again_rect, border_radius=10)
+            pygame.draw.rect(screen, (255,255,255), _play_again_rect, 2, border_radius=10)
+            _pa_surf = font_medium.render("Play Again", True, (255,255,255))
+            screen.blit(_pa_surf, (_play_again_rect.centerx - _pa_surf.get_width()//2,
+                                    _play_again_rect.centery - _pa_surf.get_height()//2))
 
 
-    elif game_paused:
+    elif game_paused and not _victory_prompt:
         screen.blit(_pause_overlay, (0, 0))
         pause_surf = font_huge.render("PAUSED", True, (255, 255, 255))
-        screen.blit(pause_surf, (SCREEN_WIDTH//2 - pause_surf.get_width()//2, PLAY_H//2 - pause_surf.get_height()//2))
+        _pz_y = PLAY_H//2 - 200
+        screen.blit(pause_surf, (SCREEN_WIDTH//2 - pause_surf.get_width()//2, _pz_y))
+        # Controls reference (two columns)
+        _pz_rows = [
+            ("F  /  G",            "Spawn a Forager / Guard"),
+            ("Shift + click",      "Forager or Guard: auto-buy on/off"),
+            ("Rally, then click",  "Map: rally   Enemy: hunt"),
+            ("",                   "Enemy anthill: siege   Your anthill: defend"),
+            ("Forage, then click", "Send foragers to a spot"),
+            ("Circled x",          "Cancel that rally, hunt, siege or forage"),
+            ("Right-click",        "Cancel newest rally / placement"),
+            ("Esc",                "Cancel placement / leave full screen"),
+            ("Arrow keys",         "Scroll the map (or drag the minimap)"),
+            ("Tab",                "Jump between your anthills"),
+            ("P",                  "Pause / resume"),
+            ("M",                  "Music on / off"),
+            ("Cmd+Ctrl+F / F11",   "Full screen"),
+        ]
+        _pz_lh = font_notice.get_height() + 6
+        _pz_w, _pz_h = 640, 44 + _pz_lh * len(_pz_rows)
+        _pz_rect = pygame.Rect(SCREEN_WIDTH//2 - _pz_w//2, _pz_y + pause_surf.get_height() + 16, _pz_w, _pz_h)
+        _pz_bg = pygame.Surface(_pz_rect.size, pygame.SRCALPHA); _pz_bg.fill((15, 20, 15, 215))
+        screen.blit(_pz_bg, _pz_rect.topleft)
+        pygame.draw.rect(screen, (150, 200, 140), _pz_rect, 2, border_radius=6)
+        _pz_t = font_notice.render("Controls", True, (200, 255, 190))
+        screen.blit(_pz_t, (_pz_rect.centerx - _pz_t.get_width()//2, _pz_rect.y + 10))
+        for _i, (_k, _d) in enumerate(_pz_rows):
+            _yy = _pz_rect.y + 38 + _i * _pz_lh
+            if _k:
+                _ks = font_notice.render(_k, True, (255, 220, 120))
+                screen.blit(_ks, (_pz_rect.x + 215 - _ks.get_width(), _yy))
+            _ds = font_notice.render(_d, True, (235, 235, 235))
+            screen.blit(_ds, (_pz_rect.x + 235, _yy))
 
     # Confirmation modal — "Are you sure you want to reset?"
     if _confirm_reset:
@@ -6227,10 +8819,24 @@ while True:
             if _bd.alive:
                 pygame.draw.circle(_mm_surf, (100, 180, 255),
                                    (int(_bd.pos.x/MAP_W*_MM_W), int(_bd.pos.y/MAP_H*_MM_H)), 3)
-        # Rally point (orange dot)
-        if rally_point is not None:
-            pygame.draw.circle(_mm_surf, (220, 120, 0),
-                               (int(rally_point[0]/MAP_W*_MM_W), int(rally_point[1]/MAP_H*_MM_H)), 3)
+        # Rally markers: orange dot; siege magenta ring; defence cyan ring
+        for _r in rallies:
+            _mx_, _my_ = int(_r.point[0]/MAP_W*_MM_W), int(_r.point[1]/MAP_H*_MM_H)
+            if _r.kind == "defend":   pygame.draw.circle(_mm_surf, (90, 220, 255), (_mx_, _my_), 6, 2)
+            elif _r.kind == "siege":  pygame.draw.circle(_mm_surf, (255, 80, 210), (_mx_, _my_), 6, 2)
+            else:                     pygame.draw.circle(_mm_surf, (220, 120, 0), (_mx_, _my_), 3)
+    # Anthills under attack flash on the minimap
+    for _ah in anthills:
+        if _ah.under_attack_timer > 0 and (pygame.time.get_ticks() // 250) % 2 == 0:
+            pygame.draw.circle(_mm_surf, (255, 50, 50),
+                               (int(_ah.pos.x/MAP_W*_MM_W), int(_ah.pos.y/MAP_H*_MM_H)), 6, 2)
+    # Territory (faint green wash on the minimap)
+    if _territory_mm is not None and _mm_rebuild:
+        _mm_surf.blit(_territory_mm, (0, 0))
+    # Highways on the minimap
+    for _road in _roads:
+        pygame.draw.lines(_mm_surf, (170, 135, 85), False,
+                          [(int(_q[0]/MAP_W*_MM_W), int(_q[1]/MAP_H*_MM_H)) for _q in _road[9][::3] + [_road[9][-1]]], 1)
     # Viewport rectangle and border drawn every frame (cheap)
     _vx = int(cam_x / MAP_W * _MM_W)
     _vy = int(cam_y / MAP_H * _MM_H)
@@ -6239,6 +8845,26 @@ while True:
     pygame.draw.rect(_mm_surf, (255, 255, 255, 180), (_vx, _vy, _vw, _vh), 1)
     pygame.draw.rect(_mm_surf, (0, 0, 0, 120), (0, 0, _MM_W, _MM_H), 1)
     screen.blit(_mm_surf, (_MM_X, _MM_Y))
+
+    # Food hotspot — until the first anthill is placed, highlight the 1/16th of the
+    # map (4 columns × 4 rows) holding the most food, to help pick a nest site.
+    if not anthills and not game_over:
+        if _food_hotspot is None and foods:
+            _fh_counts = {}
+            for _fh_f in foods:
+                _fh_k = (min(3, int(_fh_f.pos.x / (MAP_W / 4))), min(3, int(_fh_f.pos.y / (MAP_H / 4))))
+                _fh_counts[_fh_k] = _fh_counts.get(_fh_k, 0) + 1
+            _food_hotspot = max(_fh_counts, key=_fh_counts.get)
+        if _food_hotspot is not None:
+            _fh_w, _fh_h = _MM_W / 4, _MM_H / 4
+            _fh_rect = pygame.Rect(_MM_X + int(_food_hotspot[0] * _fh_w), _MM_Y + int(_food_hotspot[1] * _fh_h),
+                                   int(_fh_w), int(_fh_h))
+            # Faint yellow wash that gently pulses (alpha ~35-75)
+            if not hasattr(pygame, "_fh_fill") or pygame._fh_fill.get_size() != _fh_rect.size:
+                pygame._fh_fill = pygame.Surface(_fh_rect.size, pygame.SRCALPHA)
+                pygame._fh_fill.fill((255, 230, 60))
+            pygame._fh_fill.set_alpha(int(55 + 20 * math.sin(pygame.time.get_ticks() * 0.003)))
+            screen.blit(pygame._fh_fill, _fh_rect.topleft)
 
     pygame.draw.rect(screen, UI_COLOR, toolbar_rect)
     draw_tech_tree(screen)
@@ -6263,17 +8889,19 @@ while True:
     if len(anthills) > 0 and not game_over:
         _spawn_n = 10 if game_stats['food']>=1000 else (5 if game_stats['food']>=500 else (2 if game_stats['food']>=100 else 1))
         _btn_tips = [
-            (forager_btn, f"Spawn {_spawn_n} forager{'s' if _spawn_n>1 else ''} ({FORAGER_COST} food each)"),
-            (guard_btn, f"Spawn {_spawn_n} guard{'s' if _spawn_n>1 else ''} ({GUARD_COST} food each)"),
+            (forager_btn, f"Spawn {_spawn_n} forager{'s' if _spawn_n>1 else ''} ({FORAGER_COST} food each)"
+                          + (" — AUTO-BUY ON (shift+click to stop)" if auto_buy_forager else f" — shift+click to auto-buy every {AUTO_BUY_INTERVAL // 60}s")),
+            (guard_btn, f"Spawn {_spawn_n} guard{'s' if _spawn_n>1 else ''} ({GUARD_COST} food each)"
+                          + (" — AUTO-BUY ON (shift+click to stop)" if auto_buy_guard else f" — shift+click to auto-buy every {AUTO_BUY_INTERVAL // 60}s")),
         ]
         # Forage button tooltip
-        if forage_btn.collidepoint(_mp) and _has_forager:
+        if forage_btn.collidepoint(_mp) and _frame_has_forager:
             if forage_cooldown > 0:
                 _forg_tip = "Forage: recharging..."
             elif build_mode_forage:
-                _forg_tip = "Click the map to send some of your foragers there"
+                _forg_tip = "Click the map to send about half your foragers there"
             else:
-                _forg_tip = "Forage: send half your foragers to a spot (15s cooldown)"
+                _forg_tip = f"Forage: send half your foragers to a spot for {FORAGE_DURATION // 60}s ({FORAGE_COOLDOWN // 60}s cooldown)"
             tip_surf = font_small.render(_forg_tip, True, (255, 255, 220))
             tip_bg   = pygame.Surface((tip_surf.get_width() + 8, tip_surf.get_height() + 4), pygame.SRCALPHA)
             tip_bg.fill((30, 30, 30, 200))
@@ -6282,15 +8910,16 @@ while True:
             screen.blit(tip_bg,  (tx, ty))
             screen.blit(tip_surf, (tx + 4, ty + 2))
         # Rally button tooltip
-        if rally_btn.collidepoint(_mp) and _has_guard:
-            if rally_cooldown > 0:
-                _rly_tip = "Rally: recharging..."
+        if rally_btn.collidepoint(_mp) and _frame_has_guard:
+            if len(rallies) >= MAX_RALLIES:
+                _rly_tip = f"{MAX_RALLIES} rallies active - click the small x on a rally marker to cancel one"
+            elif rally_charges == 0:
+                _rly_tip = f"Rally: recharging (a charge refills every {RALLY_COOLDOWN // 60}s)"
             elif build_mode_rally:
-                _rly_tip = "Click the map to set rally point"
-            elif rally_point:
-                _rly_tip = f"Rally active — guards patrol the marked area ({math.ceil(rally_timer/60)}s left)"
+                _rly_tip = "Click the map to rally, an enemy to hunt, an enemy anthill to siege, or your anthill to defend it"
             else:
-                _rly_tip = "Send half your guards here temporarily"
+                _rly_tip = (f"Send guards somewhere - {rally_charges}/{RALLY_MAX_CHARGES} charges"
+                            + f", {len(rallies)}/{MAX_RALLIES} rallies active")
             tip_surf = font_small.render(_rly_tip, True, (255, 255, 220))
             tip_bg   = pygame.Surface((tip_surf.get_width() + 8, tip_surf.get_height() + 4), pygame.SRCALPHA)
             tip_bg.fill((30, 30, 30, 200))
@@ -6307,7 +8936,7 @@ while True:
                 ty = toolbar_y - tip_bg.get_height() - 3  # always above toolbar top
                 screen.blit(tip_bg,  (tx, ty))
                 screen.blit(tip_surf, (tx + 4, ty + 2))
-                
+
     # Slider tooltips were removed for cosmetic reasons but retained here so they can be reimplemented later if desired.
     # _SLIDER_TIPS = [
     #     (scent_slider,   "Trail following behaviour"),
@@ -6324,7 +8953,7 @@ while True:
     #         screen.blit(tip_bg,  (tx, ty))
     #         screen.blit(tip_surf, (tx + 4, ty + 2))
     #         break
-    
+
     # Compute role presence flags once for button visibility checks below
     _has_lc = _frame_has_lc  # from per-frame cache
     _has_af = _frame_has_af  # from per-frame cache
@@ -6332,8 +8961,8 @@ while True:
         _al_col = (0, 160, 200) if auto_leaf_retrieval else (80, 80, 80)
         pygame.draw.rect(screen, _al_col, auto_leaf_btn)
         _al_txt = (255, 255, 255) if auto_leaf_retrieval else (160, 160, 160)
-        _al_l1 = font_btn.render("Auto Leaf", True, _al_txt)
-        _al_l2 = font_btn.render("Retrieval", True, _al_txt)
+        _al_l1 = font_btn.render("Bring Leaves", True, _al_txt)
+        _al_l2 = font_btn.render("Home", True, _al_txt)
         _al_total_h = _al_l1.get_height() + 2 + _al_l2.get_height()
         _al_top = auto_leaf_btn.centery - _al_total_h // 2
         screen.blit(_al_l1, (auto_leaf_btn.centerx - _al_l1.get_width()//2, _al_top))
@@ -6369,7 +8998,7 @@ while True:
     # Queen button — shown when defeated anthills are available
     if defeated_anthills_available > 0 and anthills and not game_over:
         _can_afford_queen = game_stats['food'] >= QUEEN_COST
-        _q_col = (160, 120, 20) if _can_afford_queen else (55, 55, 55)
+        _q_col = ((230, 180, 40) if build_mode_queen else (160, 120, 20)) if _can_afford_queen else (55, 55, 55)
         _q_txt_col = (255, 255, 255) if _can_afford_queen else (130, 130, 130)
         pygame.draw.rect(screen, _q_col, queen_btn)
         _q_lbl = font_btn.render("Queen", True, _q_txt_col)
@@ -6379,10 +9008,12 @@ while True:
     if queen_btn.collidepoint(_mp) and defeated_anthills_available > 0 and anthills and not game_over:
         if game_stats['food'] < QUEEN_COST:
             _qt = f"Queen: need {QUEEN_COST} food to send a queen ant"
-        elif queen_ants:
+        elif build_mode_queen:
+            _qt = "Click a defeated anthill on the map (click Queen again to cancel)"
+        elif not _queen_targets():
             _qt = f"Queen en route — {len(queen_ants)} queen(s) walking"
         else:
-            _qt = f"Send a queen to captured anthill ({QUEEN_COST} food)"
+            _qt = f"Choose a defeated anthill to send a queen to ({QUEEN_COST} food)"
         tip_surf = font_small.render(_qt, True, (255, 220, 80))
         tip_bg   = pygame.Surface((tip_surf.get_width() + 8, tip_surf.get_height() + 4), pygame.SRCALPHA)
         tip_bg.fill((30, 30, 30, 200))
@@ -6390,14 +9021,21 @@ while True:
         ty = toolbar_y - tip_bg.get_height() - 3
         screen.blit(tip_bg,  (tx, ty))
         screen.blit(tip_surf, (tx + 4, ty + 2))
-    if _has_guard or build_mode_rally or rally_point:
-        _rly_col = (55,55,55) if rally_cooldown > 0 \
-            else ((0,160,220) if build_mode_rally \
-            else ((0,120,80) if rally_point \
-            else (70,90,110)))
-        _rly_lbl = "Rally"  # greyed out when on cooldown or active, no timer text
+    if _has_guard or build_mode_rally or rallies:
+        # Colour saturation shows stored charges: grey at 0, deepening to full blue at max
+        _rly_blocked = rally_charges == 0 or len(rallies) >= MAX_RALLIES
+        if len(rallies) >= MAX_RALLIES:
+            _rly_col = (55,55,55)
+        else:
+            _lvl  = (rally_charges / RALLY_MAX_CHARGES) ** 1.4   # spread the middle levels apart
+            _grey = (72, 74, 78)
+            _full = (0, 140, 235)
+            _rly_col = tuple(int(g + (f - g) * _lvl) for g, f in zip(_grey, _full))
+        _rly_lbl = "Rally"
         pygame.draw.rect(screen, _rly_col, rally_btn)
-        _rly_txt_col = (130,130,130) if rally_cooldown > 0 else (255,255,255)
+        if build_mode_rally:   # placing: bright outline instead of a colour change
+            pygame.draw.rect(screen, (230, 245, 255), rally_btn, 2)
+        _rly_txt_col = (130,130,130) if _rly_blocked else (255,255,255)
         _rly_surf = font_btn.render(_rly_lbl, True, _rly_txt_col)
         screen.blit(_rly_surf, (rally_btn.centerx - _rly_surf.get_width()//2,
                                 rally_btn.centery - _rly_surf.get_height()//2))
@@ -6421,19 +9059,26 @@ while True:
         elif label == "Guard":
             btn_col = color if (game_stats['food'] >= GUARD_COST and len(anthills)>0) else (55, 55, 55)
         elif label == "Default":
-            _at_default = (abs(pheromone_influence - 0.73) < 0.001 and
-                           abs(deposit_strength    - 0.54) < 0.001 and
-                           abs(evap_rate           - 0.99108) < 0.00001)
+            _at_default = (abs(pheromone_influence - PHEROMONE_DEFAULTS[0]) < 0.001 and
+                           abs(deposit_strength    - PHEROMONE_DEFAULTS[1]) < 0.001 and
+                           abs(evap_rate           - PHEROMONE_DEFAULTS[2]) < 0.00001)
             btn_col = (55, 55, 55) if _at_default else color
         else: btn_col=color
         pygame.draw.rect(screen,btn_col,btn)
-        
+        if (label == "Forager" and auto_buy_forager) or (label == "Guard" and auto_buy_guard):
+            _ab_pulse = int(200 + 55 * math.sin(pygame.time.get_ticks() * 0.006))
+            pygame.draw.rect(screen, (_ab_pulse, _ab_pulse * 3 // 4, 0), btn, 3)  # gold auto-buy outline
+
         text_col = (130, 130, 130) if btn_col == (55, 55, 55) else (255, 255, 255)
         label_surf = font_btn.render(label, True, text_col)
         screen.blit(label_surf, (btn.x + (btn.width - label_surf.get_width())//2, btn.centery - label_surf.get_height()//2))
 
-    for rect,label,val in [(scent_slider,"Scent",pheromone_influence), (deposit_slider,"Deposit",deposit_strength/2.0), (evap_slider,"Evap",(evap_rate-0.970)/0.029)]:
+    for rect,label,val in [(scent_slider,"Scent",pheromone_influence/SCENT_MAX), (deposit_slider,"Deposit",deposit_strength/DEPOSIT_MAX), (evap_slider,"Evap",_slider_from_evap(evap_rate))]:
         pygame.draw.rect(screen,(180,180,180),rect)
+        _dv = {"Scent": PHEROMONE_DEFAULTS[0]/SCENT_MAX, "Deposit": PHEROMONE_DEFAULTS[1]/DEPOSIT_MAX,
+               "Evap": _slider_from_evap(PHEROMONE_DEFAULTS[2])}[label]
+        _dx = int(rect.left + _dv * rect.width)
+        pygame.draw.line(screen, (90, 90, 90), (_dx, rect.top - 2), (_dx, rect.bottom + 1), 2)  # default mark
         hx2=rect.left+max(0,min(1,val))*rect.width
         pygame.draw.circle(screen,(255,255,255),(int(hx2),rect.centery),7)
         screen.blit(font.render(f"{label}: {int(val*100)}%",True,(255,255,255)),(rect.x, rect.y - 16))
@@ -6441,23 +9086,19 @@ while True:
     header_x = scent_slider.x + (scent_slider.width - header.get_width()) // 2
     screen.blit(header, (header_x, toolbar_y + 8))
 
-    ab = alive_beetles
-    ac = alive_caterpillars
-    al = alive_antlions
-    alz = alive_lizards
-    
-    if grace_timer > 0 and not game_over: threat_text = f"Threat: starts in {grace_timer // 60}s"
-    elif game_over: threat_text = f"Threat: HALTED"
+    if grace_timer > 0 and not game_over and not anthills: threat_text = "Threat: after you place your Hill"
+    elif grace_timer > 0 and not game_over: threat_text = "Threat: grace"
+    elif game_over: threat_text = "Threat: HALTED"
     else: threat_text = f"Threat: {difficulty_mult:.1f}x"
 
     diff_label = "Beginner" if difficulty_speed == 0.8 else ("Hard" if difficulty_speed == 1.8 else ("Extreme" if difficulty_speed == 2.7 else "Normal"))
-        
+
     # HUD: render base info in white, Food value in gold to make it prominent
     _first_name = colony_names.get(id(anthills[0]), "") if anthills else ""
     _colony_tag = f" | {_first_name}" if _first_name else ""
     _hud_pre  = f"Score: {game_stats['score']} | {diff_label}{_colony_tag} | {threat_text} | "
     _hud_food = f"Food: {game_stats['food']}"
-    _hud_post = f" | Leaves: {game_stats.get('leaves',0)} | Ants: {len(ants)}"
+    _hud_post = f" | Leaves: {game_stats.get('leaves',0)} | Ants: {len(ants)} | Territory: {_territory_frac*100:.0f}%{' (contested)' if _territory_contested else ''}"
     _hud_key = (_hud_pre, _hud_food, _hud_post)
     if not hasattr(pygame, "_hud_cache") or pygame._hud_cache[0] != _hud_key:
         pygame._hud_cache = (_hud_key,
@@ -6472,68 +9113,241 @@ while True:
     _hud_x += _hud_food_surf.get_width()
     screen.blit(_hud_post_surf, (_hud_x, 10))
 
+    _now_ms = pygame.time.get_ticks()
+    _now_fr = pygame._frame_counter
+    _events[:] = [e for e in _events if e[2] > _now_fr]
 
-    # --- Terminal performance diagnostics (every 5 seconds) ---
-    if not hasattr(pygame, '_perf_next_ms'):
-        pygame._perf_next_ms = pygame.time.get_ticks() + 5000
-        pygame._perf_frame_count = 0
-        pygame._perf_last_ms = pygame.time.get_ticks()
-    pygame._perf_frame_count += 1
-    if pygame.time.get_ticks() >= pygame._perf_next_ms:
-        _now_ms = pygame.time.get_ticks()
-        _elapsed = max(1, _now_ms - pygame._perf_last_ms)
-        _actual_fps = pygame._perf_frame_count / (_elapsed / 1000.0)
-        pygame._perf_next_ms = _now_ms + 5000
-        pygame._perf_last_ms = _now_ms
-        pygame._perf_frame_count = 0
+    # --- Off-screen attack alerts: edge arrows pointing at anthills under attack ---
+    _alert_arrow_rects.clear()
+    if not game_over and not choosing_difficulty:
+        _pulse = 0.5 + 0.5 * math.sin(_now_ms * 0.012)
+        for _ah in anthills:
+            if _ah.under_attack_timer <= 0: continue
+            _hx, _hy = _ah.pos.x - cam_x, _ah.pos.y - cam_y
+            if 0 <= _hx <= SCREEN_WIDTH and 0 <= _hy <= PLAY_H: continue   # visible already
+            _cxs, _cys = SCREEN_WIDTH / 2, PLAY_H / 2
+            _dx, _dy = _hx - _cxs, _hy - _cys
+            _sc = min((SCREEN_WIDTH / 2 - 34) / abs(_dx) if _dx else 1e9,
+                      (PLAY_H / 2 - 34) / abs(_dy) if _dy else 1e9)
+            _axp, _ayp = _cxs + _dx * _sc, _cys + _dy * _sc
+            _ang = math.atan2(_dy, _dx)
+            _ux, _uy = math.cos(_ang), math.sin(_ang); _px, _py = -_uy, _ux
+            _sz = 16 + 4 * _pulse
+            _tri = [(_axp + _ux*_sz, _ayp + _uy*_sz),
+                    (_axp - _ux*_sz*0.7 + _px*_sz*0.8, _ayp - _uy*_sz*0.7 + _py*_sz*0.8),
+                    (_axp - _ux*_sz*0.7 - _px*_sz*0.8, _ayp - _uy*_sz*0.7 - _py*_sz*0.8)]
+            pygame.draw.circle(screen, (60, 0, 0), (int(_axp), int(_ayp)), int(_sz + 6))
+            pygame.draw.polygon(screen, (255, int(60 + 80 * _pulse), 60), _tri)
+            pygame.draw.polygon(screen, (255, 230, 230), _tri, 2)
+            _alert_arrow_rects.append((pygame.Rect(int(_axp - 26), int(_ayp - 26), 52, 52), _ah))
 
-        _perf_gfx   = "FAST" if fast_graphics else "BEST"
-        _n_ants     = sum(1 for a in ants if a.alive)
-        _n_dead     = len(dead_ants)
-        _n_toxic    = sum(1 for da in dead_ants if da.death_timer > DEATH_GRACE)
-        _n_dead_en  = len(dead_enemies)
-        _n_enemy    = sum(1 for e in enemy_ants if e.alive)
-        _n_leaves   = len(leaves)
-        _n_foods    = len(foods)
-        _n_beetles  = alive_beetles
-        _n_cats     = alive_caterpillars
-        _n_liz      = alive_lizards
-        _n_ehill    = sum(1 for eh in enemy_anthills if eh.alive)
-        _n_pheromone = len(active_pheromone_cells)
+    # --- Under-attack: red edge pulse and a ring on each attacked anthill ---
+    _attacked = [h for h in anthills if h.under_attack_timer > 0] if (not game_over and not choosing_difficulty) else []
+    _ap = 0.5 + 0.5 * math.sin(_now_ms * 0.010)
+    if _attacked:
+        if _vignette is None:
+            _vignette = pygame.Surface((SCREEN_WIDTH, PLAY_H), pygame.SRCALPHA)
+            for _vi in range(18):
+                pygame.draw.rect(_vignette, (255, 0, 0, max(0, 110 - _vi * 6)),
+                                 (_vi, _vi, SCREEN_WIDTH - 2 * _vi, PLAY_H - 2 * _vi), 1)
+        _vignette.set_alpha(int(90 + 140 * _ap))
+        screen.blit(_vignette, (0, 0))
+        for _ah in _attacked:
+            _hx, _hy = int(_ah.pos.x - cam_x), int(_ah.pos.y - cam_y)
+            if -80 < _hx < SCREEN_WIDTH + 80 and -80 < _hy < PLAY_H + 80:
+                _rr = int(58 + 10 * _ap)
+                pygame.draw.ellipse(screen, (255, int(40 + 60 * _ap), 40), (_hx - _rr, _hy - int(_rr * 0.8), _rr * 2, int(_rr * 1.6)), 3)
 
-        _fps_rating = "GOOD" if _actual_fps >= 50 else ("OK" if _actual_fps >= 35 else "SLOW")
+    # ===================================================================
+    # Notification stack — every notice and countdown lives in one column at
+    # the top left, under the HUD line, in priority order:
+    #   1 under-attack alert   2 territory countdown   3 siege countdowns
+    #   3b threat warnings     4 low frame-rate offer   5 fading event messages
+    # All panels share the same left edge, width and style (UI_STACK_* settings).
+    # ===================================================================
+    _ui_y = UI_STACK_TOP
 
-        # print(f"\n[DIAG] -- {_perf_gfx} graphics | {_actual_fps:.0f} FPS ({_fps_rating}) | Threat {difficulty_mult:.1f}x --")
-        # print(f"  Entities:  ants={_n_ants}  dead_ants={_n_dead} (toxic={_n_toxic})  dead_enemies={_n_dead_en}")
-        # print(f"             enemy_ants={_n_enemy}  enemy_hills={_n_ehill}  beetles={_n_beetles}  cats={_n_cats}  lizards={_n_liz}")
-        # print(f"             leaves={_n_leaves}  foods={_n_foods}  pheromone_cells={_n_pheromone}")
+    def _ui_panel(text, fill, border, txt_col, bar=None, bar_cols=None, extra_w=0):
+        """Draw one stacked panel at _ui_y; returns its rect. bar = 0..1 progress."""
+        _t = font_notice.render(text, True, txt_col)
+        _w = max(UI_STACK_W, _t.get_width() + 24 + extra_w)
+        _h = _t.get_height() + 10 + (9 if bar is not None else 0)
+        _rect = pygame.Rect(UI_STACK_X, _ui_y, _w, _h)
+        _bgp = pygame.Surface(_rect.size, pygame.SRCALPHA); _bgp.fill(fill)
+        screen.blit(_bgp, _rect.topleft)
+        pygame.draw.rect(screen, border, _rect, 2, border_radius=5)
+        screen.blit(_t, (_rect.x + 12, _rect.y + 5))
+        if bar is not None:
+            _by_ = _rect.bottom - 10
+            pygame.draw.rect(screen, bar_cols[0], (_rect.x + 12, _by_, _w - 24 - extra_w, 5))
+            pygame.draw.rect(screen, bar_cols[1], (_rect.x + 12, _by_, int((_w - 24 - extra_w) * max(0.0, min(1.0, bar))), 5))
+        return _rect
 
-        _hints = []
-        if _n_ants > 150 and not fast_graphics:
-            _hints.append(f"  ! {_n_ants} ants in BEST mode -- switch to FAST (Q key) for better FPS")
-        if _n_dead > 80:
-            _hints.append(f"  ! {_n_dead} dead ant bodies -- toxic aura checks expensive; upgrade Undertakers")
-        if _n_toxic > 40:
-            _hints.append(f"  ! {_n_toxic} toxic corpses -- each checks nearby ants every frame")
-        if _n_dead_en > 30:
-            _hints.append(f"  ! {_n_dead_en} dead enemy bodies -- Scavengers would clear these")
-        if _n_leaves > 15:
-            _hints.append(f"  ! {_n_leaves} leaves -- each runs push_away against all ants every frame")
-        if _n_pheromone > 2000 and not fast_graphics:
-            _hints.append(f"  ! {_n_pheromone} pheromone cells -- overlay skipped in FAST mode")
-        if _actual_fps < 35:
-            _hints.append(f"  * FAST mode skips: leg animation, pheromones, staggered updates -- press Q")
-        if not _hints:
-            _hints.append("  OK No obvious bottlenecks at current entity counts")
-        # for _h in _hints:
-        #     print(_h)
+    # 1) Under-attack alert (clickable: jumps to the anthill)
+    _attack_banner = None
+    if _attacked:
+        _ah0 = _attacked[0]
+        _nm0 = colony_names.get(id(_ah0), "")
+        _btxt = (f"{_nm0} is" if _nm0 else ("Your anthill is" if len(anthills) == 1 else "An anthill is")) + " under attack!"
+        if len(_attacked) > 1: _btxt = f"{len(_attacked)} anthills are under attack!"
+        _off = not (0 <= _ah0.pos.x - cam_x <= SCREEN_WIDTH and 0 <= _ah0.pos.y - cam_y <= PLAY_H)
+        _btxt += ("  (click to view)" if _off else
+                  ("  - defenders responding" if any(_r.kind == "defend" and _r.target is _ah0 for _r in rallies)
+                   else "  - rally on it to defend"))
+        _ar = _ui_panel(_btxt, (int(150 + 80 * _ap), 10, 10, 225), (255, 220, 220), (255, 255, 255))
+        _attack_banner = (_ar, _ah0)
+        _ui_y = _ar.bottom + UI_STACK_GAP
+
+    # 2) Territory hold countdown
+    if _territory_hold > 0 and not game_over and not _victory_declined:
+        _tr = _ui_panel(f"TERRITORY {_territory_frac*100:.0f}%  -  HOLD TO WIN",
+                        (10, 60, 25, 210), (110, 230, 140), (220, 255, 225),
+                        bar=_territory_hold / TERRITORY_HOLD_FRAMES, bar_cols=((20, 70, 30), (110, 230, 140)))
+        _ui_y = _tr.bottom + UI_STACK_GAP
+
+    # 3) Siege countdowns (one per siege; clickable: jumps to the enemy anthill).
+    # Timed in game frames (play_frames only advances while unpaused), so estimates
+    # freeze during a pause. HP is sampled every 0.5 s of game time over a 12 s
+    # window; each shown estimate refreshes every 3 s, rounded to 10 s.
+    _siege_panel_rects = []
+    _gf = game_stats.get('play_frames', 0)
+    for _r in rallies:
+        if _r.kind != "siege" or not _r.target.alive or game_over:
+            continue
+        _eh_t = _r.target
+        if not _r.hist or _gf - _r.hist[-1][0] >= 30:
+            _r.hist.append((_gf, _eh_t.health))
+            while _r.hist and _gf - _r.hist[0][0] > 720:
+                _r.hist.pop(0)
+        if _r.eta[1] == 0: _r.eta[1] = _gf + 180
+        _frac = max(0.0, _eh_t.health / _eh_t.max_health)
+        if _gf >= _r.eta[1] and len(_r.hist) >= 4:
+            _r.eta[1] = _gf + 180
+            _t0, _h0 = _r.hist[0]
+            _rate = (_h0 - _eh_t.health) / max(0.001, (_gf - _t0) / 60.0)  # HP per game second
+            _r.eta[0] = "" if _rate > 0.5 else "not taking damage"
+        _spr = _ui_panel(f"SIEGE  {int(_frac * 100)}% HP" + (f"  -  {_r.eta[0]}" if _r.eta[0] else ""),
+                         (60, 0, 45, 200), (255, 90, 210), (255, 220, 245),
+                         bar=_frac, bar_cols=((70, 20, 20), (230, 50, 160)))
+        _siege_panel_rects.append((_spr, _r))
+        _ui_y = _spr.bottom + UI_STACK_GAP
+
+    # 3a) Grace period: bar fills until the threat begins
+    # The grace countdown starts when the first hill is placed; until then keep
+    # the bar's full length in step with the timer (Hard/Extreme shorten it)
+    if not anthills or grace_timer > _grace_total: _grace_total = grace_timer
+    if grace_timer > 0 and anthills and not game_over and not choosing_difficulty:
+        _gp = _ui_panel("GRACE PERIOD",
+                        (20, 45, 60, 200), (120, 190, 230), (220, 240, 255),
+                        bar=1 - grace_timer / max(1, _grace_total), bar_cols=((25, 50, 70), (120, 190, 230)))
+        _ui_y = _gp.bottom + UI_STACK_GAP
+
+    # 3b) Threat warnings: bar fills until the next enemy anthill / lizard arrives
+    if not game_over and not choosing_difficulty and anthills:
+        _warns = []
+        if (enemy_anthill_enabled and difficulty_mult >= 4.0
+                and difficulty_mult >= _enemy_anthill_next_threshold
+                and 0 < _first_eh_delay <= THREAT_WARN_FRAMES):
+            _warns.append(("Enemy anthill", _first_eh_delay))
+        if (difficulty_mult >= 5.0 and 0 < lizard_spawn_timer <= THREAT_WARN_FRAMES
+                and alive_lizards < max(1, int((MAX_LIZARDS + (difficulty_mult - 5.0)) * difficulty_speed))):
+            _warns.append(("Lizard", lizard_spawn_timer))
+        _wp = 0.5 + 0.5 * math.sin(pygame.time.get_ticks() * 0.008)
+        for _wn, _wf in _warns:
+            _wr = _ui_panel(f"{_wn.upper()} INCOMING",
+                            (int(90 + 40 * _wp), 55, 0, 215), (255, 190, 60), (255, 240, 200),
+                            bar=1 - _wf / THREAT_WARN_FRAMES, bar_cols=((70, 45, 10), (255, 170, 40)))
+            _ui_y = _wr.bottom + UI_STACK_GAP
+
+    # 4) Low frame-rate offer: switch to Fast Graphics (with two buttons).
+    # Appears after LOWFPS_SECONDS of low FPS, stays until answered, and is
+    # offered at most LOWFPS_MAX_OFFERS times per game.
+    _lowfps_btns = None
+    if (not fast_graphics and not game_over and not choosing_difficulty and not game_paused
+            and (_lowfps_showing or _lowfps_offers < LOWFPS_MAX_OFFERS)):
+        if not _lowfps_showing:
+            # Timed in real milliseconds: counting frames made the wait far longer
+            # than LOWFPS_SECONDS exactly when the frame rate was low (20 s of
+            # frames at 25 FPS took 48 s), so the offer rarely appeared.
+            _lf_dt = min(250, clock.get_time())
+            if clock.get_fps() < LOWFPS_THRESHOLD and len(_alive_ants) >= LOWFPS_MIN_ANTS:
+                _lowfps_frames += _lf_dt
+            else:
+                _lowfps_frames = max(0, _lowfps_frames - 2 * _lf_dt)
+            if _lowfps_frames > LOWFPS_SECONDS * 1000:
+                _lowfps_showing = True; _lowfps_offers += 1; _lowfps_frames = 0
+        if _lowfps_showing:
+            _lr = _ui_panel(f"Low frame rate ({clock.get_fps():.0f} FPS) - switch to Fast Graphics?",
+                            (20, 40, 70, 225), (120, 170, 230), (255, 255, 255), extra_w=190)
+            _sw = pygame.Rect(_lr.right - 186, _lr.y + 4, 84, _lr.height - 8)
+            _ds = pygame.Rect(_lr.right - 96, _lr.y + 4, 84, _lr.height - 8)
+            for _r2, _t2, _c2 in ((_sw, "Switch", (40, 140, 70)), (_ds, "Keep Best", (90, 90, 90))):
+                pygame.draw.rect(screen, _c2, _r2, border_radius=4)
+                _ts2 = font_small.render(_t2, True, (255, 255, 255))
+                screen.blit(_ts2, (_r2.centerx - _ts2.get_width() // 2, _r2.centery - _ts2.get_height() // 2))
+            _lowfps_btns = (_sw, _ds)
+            _ui_y = _lr.bottom + UI_STACK_GAP
+    else:
+        _lowfps_frames = 0
+        if fast_graphics: _lowfps_showing = False
+
+    # 5) Fading event messages (larger text; fade out over their last second)
+    for _ev in _events:
+        if _ev[3] is None:
+            _et = font_notice.render(_ev[0], True, _ev[1])
+            _eb = pygame.Surface((_et.get_width() + 20, _et.get_height() + 8), pygame.SRCALPHA)
+            _eb.fill((15, 15, 15, 185)); _eb.blit(_et, (10, 4))
+            _ev[3] = _eb
+        _eb = _ev[3]
+        _eb.set_alpha(int(255 * min(1.0, (_ev[2] - _now_fr) / 60.0)))   # fades over the last 60 frames
+        screen.blit(_eb, (UI_STACK_X, _ui_y)); _ui_y += _eb.get_height() + 4
+
+    if not _victory_prompt:
+        _victory_btns = None
+    # Keep the music queue going while the game itself isn't running (paused, the
+    # victory screen, game over, start screen): the normal music tick only runs
+    # during play, so a track that ended there used to leave silence.
+    if (music_enabled and not _bird_override and _music_queue
+            and (game_paused or game_over or choosing_difficulty or dev_mode_screen)):
+        try:
+            if not pygame.mixer.music.get_busy():
+                _music_q_idx = (_music_q_idx + 1) % len(_music_queue)
+                _load_track(_music_queue[_music_q_idx])
+        except Exception:
+            pass
+
+    # --- Terminal performance diagnostics (every 5 seconds; see PERF_DIAGNOSTICS) ---
+    if PERF_DIAGNOSTICS:
+        if _perf_since_ms is None:
+            _perf_since_ms = pygame.time.get_ticks()
+        _perf_frames += 1
+        _elapsed = pygame.time.get_ticks() - _perf_since_ms
+        if _elapsed >= 5000:
+            _actual_fps = _perf_frames / (_elapsed / 1000.0)
+            _perf_since_ms = None; _perf_frames = 0
+            _n_toxic = sum(1 for da in dead_ants if da.death_timer > DEATH_GRACE)
+            _n_ehill = sum(1 for eh in enemy_anthills if eh.alive)
+            print(f"\n[DIAG] -- {'FAST' if fast_graphics else 'BEST'} graphics | {_actual_fps:.0f} FPS | Threat {difficulty_mult:.1f}x --")
+            print(f"  ants={len(ants)}  dead_ants={len(dead_ants)} (toxic={_n_toxic})  dead_enemies={len(dead_enemies)}")
+            print(f"  enemy_ants={len(enemy_ants)}  enemy_hills={_n_ehill}  beetles={alive_beetles}  cats={alive_caterpillars}  lizards={alive_lizards}")
+            print(f"  leaves={len(leaves)}  foods={len(foods)}  pheromone_cells={len(active_pheromone_cells)}")
 
     if dev_mode_active:
         # Draw command buffer prompt in bottom-left corner
-        if _dev_cmd_buf or True:  # always show prompt in dev mode
-            _cmd_txt = f"> {_dev_cmd_buf}_" if _dev_cmd_buf else ("> [click map to place enemy anthill]" if _dev_place_hill else "> _")
-            _cmd_surf = font_small.render(_cmd_txt, True, (100, 255, 100))
-            screen.blit(_cmd_surf, (8, PLAY_H - _cmd_surf.get_height() - 4))
+        _cmd_col = (100, 255, 100)
+        if _dev_cmd_buf:
+            _cmd_txt = f"> {_dev_cmd_buf}_"
+        elif _dev_cmd_msg and pygame.time.get_ticks() < _dev_cmd_msg_until:
+            _cmd_txt = f"> {_dev_cmd_msg}"
+            _cmd_col = (255, 230, 120)
+        elif _dev_place_hill:
+            _cmd_txt = "> [click map to place enemy anthill]"
+        elif _dev_queen_mode:
+            _cmd_txt = "> [click an enemy anthill to send a free queen — type queen to cancel]"
+        else:
+            _cmd_txt = "> _"
+        _cmd_surf = font_small.render(_cmd_txt, True, _cmd_col)
+        screen.blit(_cmd_surf, (8, PLAY_H - _cmd_surf.get_height() - 4))
         fps = clock.get_fps()
         fps_col = (100, 255, 100) if fps >= 50 else ((255, 220, 50) if fps >= 30 else (255, 80, 80))
         fps_surf = font.render(f"DEV  |  FPS: {fps:.0f}", True, fps_col)
@@ -6587,8 +9401,10 @@ while True:
         _dy += _cmd_ref_header.get_height() + 3
         _cmd_ref_lines = [
             ("hill",  "click map to place an enemy anthill"),
-            ("queen", "spawn a queen toward nearest anthill"),
+            ("queen", "click an enemy anthill to send a free queen"),
             ("all",   "spawn 5 of every ant role"),
+            ("road",  f"toggle anthill highways (now {'ON' if ROADS_ENABLED else 'OFF'})"),
+            ("horde", f"toggle enemy ant cap (now {'ON' if enemy_ant_cap_enabled else 'OFF'})"),
         ]
         for _ck, _cv in _cmd_ref_lines:
             _ck_surf = font_small.render(f"  {_ck}", True, (100, 255, 100))
@@ -6600,7 +9416,7 @@ while True:
     # --- Beginner mode tips (ONE at a time, 3s gap, auto-dismiss on action) ---
     if difficulty_speed == 0.8 and not game_over and not choosing_difficulty and not dev_mode_screen:
         _active = _get_active_tips(
-            difficulty_speed, anthills, ants, dead_enemies,
+            anthills, ants, dead_enemies,
             seen_roles, alive_beetles, alive_caterpillars,
             alive_lizards, game_timer, game_stats)
         _IMMEDIATE_TIPS = {"place_hill", "forager_intro"}
@@ -6794,25 +9610,6 @@ while True:
                     for a in ants)
                 if _has_guard_hl:
                     pygame.draw.rect(screen, _hl_yellow, rally_btn.inflate(6, 6), 3, border_radius=4)
-
-            elif _cur_tip == "queen_available":
-                # Highlight the queen button
-                pygame.draw.rect(screen, _hl_yellow, queen_btn.inflate(6, 6), 3, border_radius=4)
-
-            elif _cur_tip == "second_anthill":
-                # Highlight all player anthills
-                for _sah in anthills:
-                    _sax = int(_sah.pos.x - cam_x); _say = int(_sah.pos.y - cam_y)
-                    if -40 <= _sax <= SCREEN_WIDTH+40 and -40 <= _say <= PLAY_H+40:
-                        pygame.draw.circle(screen, _hl_yellow, (_sax, _say), 36, 3)
-
-            elif _cur_tip == "anthill_under_attack":
-                # Highlight damaged anthills
-                for _dah in anthills:
-                    if _dah.health < _dah.max_health:
-                        _dax = int(_dah.pos.x - cam_x); _day = int(_dah.pos.y - cam_y)
-                        if -40 <= _dax <= SCREEN_WIDTH+40 and -40 <= _day <= PLAY_H+40:
-                            pygame.draw.circle(screen, _hl_yellow, (_dax, _day), 36, 3)
 
             elif _cur_tip == "queen_available":
                 # Highlight the queen button
