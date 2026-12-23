@@ -4,7 +4,7 @@
 
 ATTRIBUTION
 --------------
-22 December 2026
+Version 2.0.1 (22 December 2026)
 This game was developed by Daniel Graves (danielrgraves@gmail.com)
 and Beth Moore-Graves.
 We used AI to help develop the game.
@@ -193,6 +193,8 @@ Forage (button above Forager)
 
 Fighting
 - Guards near an anthill under attack rush to defend it
+- Click an anthill that is under attack to rally guards to it at
+  once (no need to press Rally first; uses one Rally charge)
 - Enemy ants are tough -- one guard alone loses. A guard that
   engages an enemy ant calls free guards nearby to swarm it,
   so keep your guards together.
@@ -283,7 +285,8 @@ appears above it when damaged. If it reaches zero:
 The game also ends if every one of your ants dies.
 
 Enemy ants aggressively target your anthill -- keep guards
-near your nest, and Rally on your own anthill to defend it.
+near your nest, and click your anthill while it is under attack
+to rally guards to it.
 
 
 ADVANCEMENT TREE
@@ -391,7 +394,8 @@ and converts it into a new player anthill.
 
 NAME YOUR COLONY
 ----------------
-Click on any of your anthills to name it. Type a name and
+Double-click any of your anthills to name it (not while it is
+under attack: clicking it then defends it). Type a name and
 press Enter or Escape when done, or click anywhere on the
 map to dismiss. Names appear above the anthill on the map.
 

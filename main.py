@@ -26,6 +26,9 @@ import pygame
 # ===========================================================================
 # CONFIGURATION
 # ===========================================================================
+GAME_VERSION      = "2.0.1"              # shown on the launch screen and in the crash log;
+GAME_VERSION_DATE = "22 December 2026"   # update README.txt / the About text to match
+
 SCREEN_WIDTH, SCREEN_HEIGHT = 1420, 890
 PLAY_H = SCREEN_HEIGHT - 150
 
@@ -61,6 +64,9 @@ DEFEND_SAFE_FRAMES     = 10 * 60  # a defence ends once its anthill has been saf
 DEFEND_DANGER_RADIUS   = 250    # enemies this close to a defended anthill count as danger
 DEFEND_RECRUIT_RADIUS  = 700    # guard-type ants this close to a defended home anthill join its defence
 DEFEND_RING_RADIUS     = 60     # defenders patrol a ring this far from the anthill
+HILL_CLICK_RADIUS      = 30     # click this close to your own anthill to name it (double-click) or defend it
+ATTACKED_CLICK_RADIUS  = 45     # ...and this close to defend one that is under attack (single click)
+NAME_DOUBLE_CLICK_MS   = 450    # longest gap between the two clicks of a double-click
 HUNT_CLICK_RADIUS      = 30 * 1.35   # click this close to a creature to hunt it (40.5 px; 30 +35%)
 SIEGE_CLICK_RADIUS     = 70     # click this close to an enemy anthill to siege it
 ANTHILL_MIN_SPACING    = 170    # no two anthills (yours, enemy or defeated) closer than this, centre to centre
@@ -103,6 +109,8 @@ _confirm_reset         = False    # True while the "are you sure?" modal is show
 colony_names           = {}       # dict: id(anthill) -> name string
 colony_naming_mode     = False    # True while player is typing a colony name
 _naming_anthill        = None     # the Anthill object being named
+_hill_click            = (None, -99999)   # (anthill, ms) of the last plain click on an anthill
+_order_click_ms        = -99999   # when a map click last gave an order (rally, leaf, ...)
 queen_ants             = []       # QueenAnt instances currently walking to a new anthill
 defeated_anthills_available = 0   # number of defeated enemy anthills awaiting a queen
 UNDERTAKER_DROP_RADIUS   = 150  # undertakers drop bodies this far from the anthill
@@ -153,6 +161,7 @@ TOXIC_RADIUS      = 35
 TOXIC_DAMAGE      = 0.40  # HP/frame dealt to living ants inside a corpse's aura
 TOXIC_HILL_SAFE_R = 40    # corpses this close to any anthill (player or enemy) are harmless
 _TOXIC_AVOID_RADIUS_SQ = (TOXIC_RADIUS * 2.5) ** 2  # precomputed avoidance zone
+NEST_EXIT_DIST    = 170   # ants hemmed in at the nest by corpses walk out to this distance (_nest_exit)
 DEATH_GRACE       = 240   # frames after death before body emits toxic aura (~4 seconds)
 
 # --- Pheromone grid ---
@@ -570,6 +579,7 @@ def _crash_hook(exc_type, exc, tb):
         with open(CRASH_LOG_PATH, "a") as _fh:
             _fh.write("=" * 70 + "\n")
             _fh.write(f"BelligerAnt crash  {_dt.datetime.now():%Y-%m-%d %H:%M:%S}\n")
+            _fh.write(f"BelligerAnt {GAME_VERSION} ({GAME_VERSION_DATE})\n")
             _fh.write(f"Python {_pf.python_version()}  pygame {pygame.version.ver}  "
                       f"SDL {'.'.join(map(str, pygame.get_sdl_version()))}  {_pf.platform()}\n")
             _fh.write("".join(_tb.format_exception(exc_type, exc, tb)))
@@ -2981,6 +2991,30 @@ def _nearest_anthill_pos(pos):
     return min((h.pos for h in anthills), key=lambda p: pos.distance_to(p))
 
 
+def _nest_exit(pos, hill):
+    """Point NEST_EXIT_DIST from the anthill at `hill` that an ant at `pos` should
+    walk to when dead ants surround the nest: the direction whose straight path
+    stays clearest of them. Simply turning away from each corpse in turn would
+    keep the ant bouncing around on the anthill."""
+    near = [da.pos for da in _dead_ant_grid.nearby(hill.x, hill.y, radius=2)]
+    a0 = random.uniform(0, math.tau)
+    best, best_clear = None, -1.0
+    for i in range(16):
+        ang = a0 + i * math.tau / 16
+        ex = max(15, min(MAP_W-15, hill.x + math.cos(ang) * NEST_EXIT_DIST))
+        ey = max(15, min(MAP_H-15, hill.y + math.sin(ang) * NEST_EXIT_DIST))
+        dx, dy = ex - pos.x, ey - pos.y
+        l2 = dx * dx + dy * dy
+        if l2 < 3600: continue          # already there (or the map edge is in the way)
+        clear = TOXIC_RADIUS + 10.0     # this much room is as good as any
+        for p in near:                  # distance from each corpse to the path
+            t = max(0.0, min(1.0, ((p.x - pos.x) * dx + (p.y - pos.y) * dy) / l2))
+            clear = min(clear, math.hypot(pos.x + dx * t - p.x, pos.y + dy * t - p.y))
+        if clear > best_clear:
+            best, best_clear = pygame.Vector2(ex, ey), clear
+    return best
+
+
 # --- On-screen event messages (top-left, under the HUD) ---
 EVENT_MSG_FRAMES = 270     # how long each message stays up (frames; 4.5 s at 60 FPS)
 EVENT_MSG_MAX  = 5         # most messages shown at once
@@ -3403,6 +3437,7 @@ class Ant:
         self._home_pick     = None   # anthill a food carrier is heading to (may be via a highway)
         self._home_t        = 0
         self._rn_parity     = random.randint(0, 1)
+        self._exit_t        = 0     # frames left of a committed walk out past corpses (_nest_exit)
         self._forage_target  = None   # set once per forage call; forager heads here then forgets
         self._carry_angle     = None  # outward angle (radians) set at body pickup
         self._carry_drop      = None  # drop target (Vector2) fixed at pickup; never recomputed
@@ -3623,9 +3658,16 @@ class Ant:
                 _da_dist_sq = _da_vec.length_squared()
                 if _da_dist_sq < 1225:  # TOXIC_RADIUS^2 — take damage
                     self.health -= TOXIC_DAMAGE * _tox_mult
-                elif _da_dist_sq < _AVOID_RADIUS_SQ and self.state == "wandering":
+                elif _da_dist_sq < _AVOID_RADIUS_SQ and self.state == "wandering" and self._exit_t <= 0:
+                    _hp = _nearest_anthill_pos(self.pos)
+                    _exit = (_nest_exit(self.pos, _hp)
+                             if self.pos.distance_to(_hp) < NEST_EXIT_DIST * 0.6 else None)
+                    if _exit is not None:
+                        # At the nest: pick the clearest way out and stick to it
+                        self.target = _exit
+                        self._exit_t = self.wander_timer = int(self.pos.distance_to(_exit) / self.speed)
                     # Steer away from dead ant pile during wandering
-                    if _da_dist_sq > 0:
+                    elif _da_dist_sq > 0:
                         away = _da_vec.normalize() * TOXIC_RADIUS * 1.5
                         self.target = pygame.Vector2(
                             max(15, min(MAP_W-15, self.pos.x + away.x)),
@@ -3636,6 +3678,7 @@ class Ant:
             self._die(dead_ants, game_stats); return
 
         self.attack_timer = max(0, self.attack_timer - _tick)
+        if self._exit_t > 0: self._exit_t -= _tick
 
         if self._is_regen and self.attack_timer == 0:
             if self.role == "fire_ant":
@@ -5778,7 +5821,7 @@ def reset_game():
     global rally_cooldown, rally_charges, forage_point, forage_cooldown, forage_timer, forage_used_once
     global auto_buy_forager, auto_buy_guard, _auto_buy_timer, _auto_buy_sound_timer
     global selected_leaf_cutter, selected_leaf, auto_leaf_retrieval, _tab_hill_idx
-    global colony_names, colony_naming_mode, _naming_anthill
+    global colony_names, colony_naming_mode, _naming_anthill, _hill_click, _order_click_ms
     # Notices, tips, developer mode, balance report and music
     global _lowfps_frames, _lowfps_showing, _lowfps_btns, _lowfps_offers
     global _tip_shown_at, _last_tip_dismissed_at
@@ -5849,6 +5892,7 @@ def reset_game():
     selected_leaf_cutter = None; selected_leaf = None; auto_leaf_retrieval = True
     _tab_hill_idx = -1
     colony_names = {}; colony_naming_mode = False; _naming_anthill = None
+    _hill_click = (None, -99999); _order_click_ms = -99999
 
     # --- Notices, tips, developer mode and balance report ---
     _events.clear(); _alert_arrow_rects.clear()
@@ -6056,8 +6100,8 @@ def _get_active_tips(anthills, ants, dead_enemies,
     # Colony naming tip — shown as soon as anthill placed and not yet named
     if anthills and not colony_names.get(id(anthills[0]),"") and "colony_name_tip" not in D:
         tips.append(("colony_name_tip", [
-            "Tip: click your anthill to name",
-            "your colony!",
+            "Tip: double-click your anthill to",
+            "name your colony!",
             "Press Enter, Esc, or click the",
             "map anywhere when done.",
         ]))
@@ -6073,6 +6117,19 @@ def _get_active_tips(anthills, ants, dead_enemies,
         ])
     if "forager_intro" not in D:
         return tips
+
+    # ── STAGE 1b: how to advance foragers (required; skipped once there is a Scout) ─
+    if "scout" not in seen_roles:
+        add("advance_forager", [
+            "Upgrade your Foragers to Scouts!",
+            "Click the highlighted Scout icon in",
+            "the toolbar: green = on, red = off.",
+            f"After {FORAGER_ADVANCE_FOOD} deliveries a Forager becomes",
+            f"a Scout for {ADVANCE_COST_SCOUT} food. Scouts are faster",
+            f"and carry {SCOUT_CARRY} food at a time.",
+        ])
+        if "advance_forager" not in D:
+            return tips
 
     # ── STAGE 2: food_counter (required) ─────────────────────────────────────
     add("food_counter", [
@@ -6141,17 +6198,14 @@ def _get_active_tips(anthills, ants, dead_enemies,
         if "recruit_guards" not in D:
             return tips
 
-    # ── STAGE 6: tree_intro (optional — skip until a forager is ready) ────────
-    _ready_to_advance = any(
-        a.alive and a.role == "forager" and a.food_delivered >= FORAGER_ADVANCE_FOOD
-        for a in ants)
-    if _ready_to_advance:
+    # ── STAGE 6: tree_intro (optional — a forager is ready but Scout is still off) ─
+    if (not advancement_toggles.get("scout", False) and "scout" not in seen_roles
+            and any(a.alive and a.role == "forager" and a.food_delivered >= FORAGER_ADVANCE_FOOD
+                    for a in ants)):
         add("tree_intro", [
-            "A forager is ready to advance!",
-            "Click a branch node to allow it.",
-            "Advancing a unit costs food.",
-            "Direct your resources wisely!",
-            "Green = on, Red = off.",
+            "A Forager is ready to advance, but",
+            "Scout is switched off. Click the",
+            "Scout icon so it turns green.",
         ])
         if "tree_intro" not in D:
             return tips
@@ -6181,14 +6235,14 @@ def _get_active_tips(anthills, ants, dead_enemies,
             f"Recruit one now ({GUARD_COST} food)!"
         ]))
 
-    # Advance forager hint (enough food, no scout yet)
-    if game_stats['food'] >= 30 and "scout" not in seen_roles:
-        tips.append(("advance_forager", [
-            "Tip: a Forager is ready to advance!",
-            "Enable Scout in the advancement tree.",
-            "Scouts are faster and carry more food.",
-            "Scouts can evolve further into",
-            "Carriers, Scavengers, or Leaf-Cutters.",
+    # What comes after Scout
+    if "scout" in seen_roles and not seen_roles & {"carrier", "scavenger", "leaf_cutter"}:
+        tips.append(("scout_paths", [
+            "Tip: Scouts can advance too, into",
+            "Carriers (haul more food), Scavengers",
+            "(collect dead enemies) or",
+            "Leaf-Cutters (fetch leaves). Click",
+            "an icon to switch that role on.",
         ]))
 
     # Dead ant warning (undertaker)
@@ -6352,8 +6406,8 @@ def _get_active_tips(anthills, ants, dead_enemies,
         tips.append(("anthill_critical", [
             "Warning: your anthill is critical!",
             "If it falls and you have no other",
-            "anthill, the game ends. Rally, then",
-            "click your anthill to defend it NOW!",
+            "anthill, the game ends. Click your",
+            "anthill now to rally guards to it!",
         ]))
 
     # Second anthill tip — shown once the player has 2+ anthills
@@ -6854,6 +6908,28 @@ while True:
                 # pick up leaves or open the naming of an anthill under the cursor
                 _map_click_used = (build_mode or build_mode_rally or build_mode_forage or build_mode_queen
                                    or build_mode_aphid_farm or _dev_place_hill or _dev_queen_mode)
+                _was_naming = _naming_anthill if colony_naming_mode else None
+                colony_naming_mode = False; _naming_anthill = None    # any click ends naming
+                # A plain click on an anthill that is under attack defends it at once
+                # (same as Rally, then clicking it)
+                _defend_click = None
+                if (not _map_click_used and selected_leaf_cutter is None and not game_paused and not game_over
+                        and not toolbar_rect.collidepoint(mp)):
+                    _defend_click = min((h for h in anthills if h.under_attack_timer > 0
+                                         and math.hypot(world_mp[0]-h.pos.x, world_mp[1]-h.pos.y) < ATTACKED_CLICK_RADIUS),
+                                        key=lambda h: math.hypot(world_mp[0]-h.pos.x, world_mp[1]-h.pos.y), default=None)
+                if _defend_click is not None:
+                    _map_click_used = True
+                    if any(_r.kind == "defend" and _r.target is _defend_click for _r in rallies):
+                        _push_event("Guards are already rallied to defend this anthill", (140, 220, 255))
+                        _defend_click = None
+                    elif not any(a.alive and a._is_combat for a in ants):
+                        _push_event("No guards to defend with - recruit some", (255, 170, 120))
+                        _defend_click = None
+                    elif rally_charges <= 0 or len(rallies) >= MAX_RALLIES:
+                        _push_event(f"Rally is ready in {math.ceil(rally_cooldown / 60)} s" if rally_charges <= 0
+                                    else f"Already {MAX_RALLIES} rallies - click an x to call one off", (255, 170, 120))
+                        _defend_click = None
                 for role, rect in tech_tree_rects.items():
                     if rect.collidepoint(mp):
                         if dev_mode_active and role in ("forager", "guard") and anthills:
@@ -6929,6 +7005,9 @@ while True:
                       and len(rallies) < MAX_RALLIES):
                     build_mode_rally = not build_mode_rally  # toggle; re-click deselects
                     if build_mode_rally: build_mode = build_mode_forage = build_mode_queen = build_mode_aphid_farm = False
+                elif rally_btn.collidepoint(mp) and not game_over and not game_paused:
+                    _push_event(f"Rally is ready in {math.ceil(rally_cooldown / 60)} s" if rally_charges <= 0
+                                else f"Already {MAX_RALLIES} rallies - click an x to call one off", (255, 170, 120))
                 elif forage_btn.collidepoint(mp) and not game_over and not game_paused and forage_cooldown == 0:
                     _has_foragers_btn = _frame_has_forager
                     if _has_foragers_btn:
@@ -7111,7 +7190,7 @@ while True:
                 _has_guards_now = any(a.alive and a.role in
                     ("guard","fire_ant","soldier","major_soldier","super_major","poison_ant")
                     for a in ants)
-                if (build_mode_rally and _has_guards_now and not toolbar_rect.collidepoint(mp) and not game_paused
+                if ((build_mode_rally or _defend_click is not None) and _has_guards_now and not toolbar_rect.collidepoint(mp) and not game_paused
                         and len(rallies) < MAX_RALLIES):
                     # Check if player clicked on or near an enemy to target-follow it
                     _RALLY_ROLES = ("guard","fire_ant","soldier","major_soldier","super_major","poison_ant")
@@ -7127,14 +7206,21 @@ while True:
                         if _eh.alive and math.hypot(world_mp[0]-_eh.pos.x, world_mp[1]-_eh.pos.y) < SIEGE_CLICK_RADIUS:
                             _clicked_hill = _eh
                             break
+                    # A click right on your own anthill defends it, even with an enemy ant on it
+                    if _defend_click is not None or any(
+                            math.hypot(world_mp[0]-_hh.pos.x, world_mp[1]-_hh.pos.y) < HILL_CLICK_RADIUS for _hh in anthills):
+                        _clicked_hill = None
+                        _clicked_enemy = None
                     if _clicked_hill is not None:
                         _clicked_enemy = None
                     # Clicking near one of your own anthills sets a home defence rally
                     _clicked_home = None
-                    if _clicked_hill is None and _clicked_enemy is None:
-                        for _hh in anthills:
-                            if math.hypot(world_mp[0]-_hh.pos.x, world_mp[1]-_hh.pos.y) < SIEGE_CLICK_RADIUS:
-                                _clicked_home = _hh; break
+                    if _defend_click is not None:
+                        _clicked_home = _defend_click
+                    elif _clicked_hill is None and _clicked_enemy is None:
+                        _hh = min(anthills, key=lambda h: math.hypot(world_mp[0]-h.pos.x, world_mp[1]-h.pos.y), default=None)
+                        if _hh is not None and math.hypot(world_mp[0]-_hh.pos.x, world_mp[1]-_hh.pos.y) < SIEGE_CLICK_RADIUS:
+                            _clicked_home = _hh
                     if _clicked_home is not None:
                         _new_r = Rally("defend", (float(_clicked_home.pos.x), float(_clicked_home.pos.y)), _clicked_home)
                         _push_event((colony_names.get(id(_clicked_home)) or "Anthill") + " - guards rallying to defend", (140, 220, 255))
@@ -7180,24 +7266,25 @@ while True:
                         play_sound(sfx_queen)
                         build_mode_queen = False
 
-                # Click on placed anthill to rename it.
-                # Clicking anywhere else on the map dismisses naming mode.
-                if colony_naming_mode and not toolbar_rect.collidepoint(mp):
-                    # Any map click dismisses unless it hits the same anthill
-                    _hit_naming_ah = (_naming_anthill is not None and
-                        math.hypot(world_mp[0]-_naming_anthill.pos.x,
-                                   world_mp[1]-_naming_anthill.pos.y) < 30)
-                    if not _hit_naming_ah:
-                        colony_naming_mode = False; _naming_anthill = None
-                if (anthills and not _map_click_used and not toolbar_rect.collidepoint(mp)
-                        and not game_paused and not game_over):
-                    for _ah_click in anthills:
-                        if math.hypot(world_mp[0]-_ah_click.pos.x, world_mp[1]-_ah_click.pos.y) < 30:
-                            if colony_naming_mode and _naming_anthill is _ah_click:
-                                colony_naming_mode = False; _naming_anthill = None
-                            else:
-                                colony_naming_mode = True; _naming_anthill = _ah_click
-                            break
+                # Double-click an anthill to name it. (A single click only shows a hint, and
+                # clicks that gave an order don't count, so naming can't get in the way of
+                # defending. An anthill under attack never opens naming: see _defend_click.)
+                _click_ms = pygame.time.get_ticks()
+                if _map_click_used:
+                    _order_click_ms = _click_ms
+                    _hill_click = (None, -99999)
+                elif not toolbar_rect.collidepoint(mp) and not game_paused and not game_over:
+                    _ah_click = next((h for h in anthills if math.hypot(world_mp[0]-h.pos.x, world_mp[1]-h.pos.y)
+                                      < HILL_CLICK_RADIUS), None)
+                    if _ah_click is None or _click_ms - _order_click_ms < 1000:
+                        _hill_click = (None, -99999)
+                    elif _hill_click[0] is _ah_click and _click_ms - _hill_click[1] <= NAME_DOUBLE_CLICK_MS:
+                        colony_naming_mode = True; _naming_anthill = _ah_click
+                        _hill_click = (None, -99999)
+                    else:
+                        _hill_click = (_ah_click, _click_ms)
+                        if _was_naming is None:
+                            _push_event("Double-click an anthill to name it", (200, 200, 200))
                 if not toolbar_rect.collidepoint(mp) and build_mode and len(anthills)==0 and not game_paused:
                     _on_leaf = any(math.hypot(world_mp[0]-lf.x, world_mp[1]-lf.y) < LEAF_RADIUS+20
                                   for lf in leaves if not lf.falling)
@@ -7248,13 +7335,14 @@ while True:
             return False
         n_guards_cur = _frame_n_guards  # from per-frame cache
         _dismissals = [
-            _check_auto_dismiss("tree_intro",         "scout" in seen_roles),
+            _check_auto_dismiss("tree_intro",         advancement_toggles.get("scout", False)),
             _check_auto_dismiss("beetle_no_guard",    n_guards_cur >= 1),
             _check_auto_dismiss("early_guards",       n_guards_cur >= 2),
             _check_auto_dismiss("recruit_guards",     n_guards_cur >= 1),
             _check_auto_dismiss("caterpillar_eating", alive_caterpillars == 0 or game_stats["food"] >= 20),
             _check_auto_dismiss("lizard_warning",     alive_lizards == 0),
-            _check_auto_dismiss("advance_forager",     "scout" in seen_roles),
+            _check_auto_dismiss("advance_forager",    advancement_toggles.get("scout", False)),
+            _check_auto_dismiss("scout_paths",        bool(seen_roles & {"carrier", "scavenger", "leaf_cutter"})),
             _check_auto_dismiss("try_scavenger",      "scavenger" in seen_roles),
             _check_auto_dismiss("try_undertaker",     "undertaker" in seen_roles),
             _check_auto_dismiss("recruit_hint",       len([a for a in ants if a.role in ("forager","guard")]) > 1),
@@ -8025,6 +8113,10 @@ while True:
             screen.blit(_eah_lbl, (_eah_rect.centerx - _eah_lbl.get_width()//2,
                                    _eah_rect.centery - _eah_lbl.get_height()//2))
 
+        # Version number — lower left corner
+        _ver_surf = font_small.render(f"Version {GAME_VERSION} ({GAME_VERSION_DATE})", True, (200, 215, 230))
+        screen.blit(_ver_surf, (20, PLAY_H - 33 - _ver_surf.get_height()//2))
+
         # Full screen button — left of About
         _fs_btn = pygame.Rect(SCREEN_WIDTH - 250, PLAY_H - 50, 120, 34)
         _fs_col = (80, 100, 130) if not _fs_btn.collidepoint(mp) else (110, 140, 180)
@@ -8069,7 +8161,7 @@ while True:
                 '',
                 'ATTRIBUTION',
                 '--------------',
-                '22 December 2026',
+                'Version 2.0.1 (22 December 2026)',
                 'This game was developed by Daniel Graves (danielrgraves@gmail.com)',
                 'and Beth Moore-Graves.',
                 'We used AI to help develop the game.',
@@ -8258,6 +8350,8 @@ while True:
                 '',
                 'Fighting',
                 '- Guards near an anthill under attack rush to defend it',
+                '- Click an anthill that is under attack to rally guards to it at',
+                '  once (no need to press Rally first; uses one Rally charge)',
                 '- Enemy ants are tough -- one guard alone loses. A guard that',
                 '  engages an enemy ant calls free guards nearby to swarm it,',
                 '  so keep your guards together.',
@@ -8348,7 +8442,8 @@ while True:
                 'The game also ends if every one of your ants dies.',
                 '',
                 'Enemy ants aggressively target your anthill -- keep guards',
-                'near your nest, and Rally on your own anthill to defend it.',
+                'near your nest, and click your anthill while it is under attack',
+                'to rally guards to it.',
                 '',
                 '',
                 'ADVANCEMENT TREE',
@@ -8456,7 +8551,8 @@ while True:
                 '',
                 'NAME YOUR COLONY',
                 '----------------',
-                'Click on any of your anthills to name it. Type a name and',
+                'Double-click any of your anthills to name it (not while it is',
+                'under attack: clicking it then defends it). Type a name and',
                 'press Enter or Escape when done, or click anywhere on the',
                 'map to dismiss. Names appear above the anthill on the map.',
                 '',
@@ -9193,7 +9289,7 @@ while True:
         _off = not (0 <= _ah0.pos.x - cam_x <= SCREEN_WIDTH and 0 <= _ah0.pos.y - cam_y <= PLAY_H)
         _btxt += ("  (click to view)" if _off else
                   ("  - defenders responding" if any(_r.kind == "defend" and _r.target is _ah0 for _r in rallies)
-                   else "  - rally on it to defend"))
+                   else "  - click the anthill to defend"))
         _ar = _ui_panel(_btxt, (int(150 + 80 * _ap), 10, 10, 225), (255, 220, 220), (255, 255, 255))
         _attack_banner = (_ar, _ah0)
         _ui_y = _ar.bottom + UI_STACK_GAP
